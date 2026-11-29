@@ -5,6 +5,7 @@
 #include <xrpla/core/operations.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -116,6 +117,33 @@ struct LiveHistory::Impl {
     mutable std::map<std::string, std::shared_future<std::shared_ptr<Records>>> decoding;
     static constexpr std::size_t cache_chunks = 8;
     static constexpr std::uint64_t cache_limit = 512ull << 20;
+    // Object values read from tail chunks, by key and version. A version's value never changes,
+    // so nothing here is ever stale, only evicted (least recently used, by what it holds). A big
+    // directory's entries (a gateway's trust lines) are read in windows (Context::
+    // preload_directory), and the versions of each window are spread over most of the tail's
+    // chunks: without these, each window decodes those chunks again, and each later read of the
+    // directory decodes them all again. With them, a directory read again decodes only the chunks
+    // of versions newer than its last read.
+    struct ValueKey {
+        Key key;
+        std::uint32_t version;
+        bool operator==(ValueKey const&) const = default;
+    };
+    struct ValueKeyHash {
+        std::size_t operator()(ValueKey const& v) const { return KeyHash{}(v.key) ^ (std::size_t{v.version} * 0x9E3779B97F4A7C15ull); }
+    };
+    struct ValueShard {
+        std::mutex mutex;
+        std::list<std::pair<ValueKey, Bytes>> order;  // most recently used first
+        std::unordered_map<ValueKey, std::list<std::pair<ValueKey, Bytes>>::iterator, ValueKeyHash> index;
+        std::uint64_t bytes = 0;
+    };
+    static constexpr std::uint64_t value_cache_limit = 512ull << 20;
+    mutable std::array<ValueShard, 16> values;
+    mutable std::atomic<std::uint64_t> value_hits{0}, value_misses{0}, chunk_decodes{0};
+    // What a cached value costs: its bytes, its key twice (list and map), and the nodes.
+    static std::uint64_t value_held(Bytes const& value) { return value.capacity() + 2 * sizeof(ValueKey) + 96; }
+    ValueShard& value_shard(ValueKey const& v) const { return values[(ValueKeyHash{}(v) >> 56) % values.size()]; }
 
     // The spools rotations retired beside this one (export.cpp's rotate_spool), newest first:
     // they are named by when they were retired. The service keeps one a day, for readers of its
@@ -174,6 +202,7 @@ struct LiveHistory::Impl {
         }
         std::shared_ptr<Records> records;
         std::uint64_t bytes = 0;
+        ++chunk_decodes;
         try {
             records = std::make_shared<Records>();
             load_chunk(chunk, path, [&](LedgerRecord&& record) {
@@ -416,7 +445,54 @@ struct LiveHistory::Impl {
         if (*v & deleted_bit) return Found{*v, std::nullopt};
         return Found{*v, chunk_of(version_ledger(*v))};
     }
-    Bytes value(Bytes const& key, Found const& found) const { return found.chunk ? value_in(*found.chunk, key, found.version) : Bytes(); }
+    // Read without `mutex`, as value_in; through the value cache.
+    Bytes value(Bytes const& key, Found const& found) const {
+        if (!found.chunk) return {};
+        ValueKey v{key_of(key), found.version};
+        auto& shard = value_shard(v);
+        {
+            std::lock_guard lock(shard.mutex);
+            if (auto it = shard.index.find(v); it != shard.index.end()) {
+                shard.order.splice(shard.order.begin(), shard.order, it->second);
+                ++value_hits;
+                return it->second->second;
+            }
+        }
+        ++value_misses;
+        auto bytes = value_in(*found.chunk, key, found.version);
+        std::lock_guard lock(shard.mutex);
+        if (shard.index.contains(v)) return bytes;  // another request read it meanwhile
+        shard.order.emplace_front(v, bytes);
+        shard.index.emplace(v, shard.order.begin());
+        shard.bytes += value_held(bytes);
+        while (shard.bytes > value_cache_limit / values.size() && shard.order.size() > 1) {
+            auto& oldest = shard.order.back();
+            shard.bytes -= value_held(oldest.second);
+            shard.index.erase(oldest.first);
+            shard.order.pop_back();
+        }
+        return bytes;
+    }
+    // Chunks a bulk read decodes at once (on the shared load pool): each pins its decoded ledgers
+    // while its values are read (a 256-ledger chunk is about 44 MB decompressed), as the piece
+    // reader's segment loads do (PieceHistory request_loads).
+    static constexpr std::size_t tail_loads = 4;
+    // The values of `wanted` (index into `keys`, its version found under `mutex`), given to `put`
+    // as each is read, without the lock. A big directory's versions are spread over hundreds of
+    // chunks, each decoded whole (hashed, decompressed, parsed) for the few objects it holds, so
+    // they are grouped by chunk: one task reads a chunk's values (decoded once, then found in the
+    // chunk cache), tail_loads chunks at once; a value already in the value cache costs its task
+    // only the lookup. Returns the first failure, once every task has run.
+    std::exception_ptr read_values(std::vector<Bytes> const& keys, std::vector<std::pair<std::size_t, Found>> const& wanted,
+                                   std::function<void(std::size_t, Bytes&&)> const& put) const {
+        std::map<std::string, std::vector<std::pair<std::size_t, Found const*>>> by_chunk;
+        for (auto const& [i, found] : wanted) by_chunk[found.chunk ? found.chunk->file.object : std::string()].emplace_back(i, &found);
+        std::vector<std::function<void()>> tasks;
+        tasks.reserve(by_chunk.size());
+        for (auto const& [file, items] : by_chunk)
+            tasks.push_back([this, &keys, &put, &items] { for (auto const& [i, found] : items) put(i, value(keys[i], *found)); });
+        return run_loads(tasks, tail_loads);
+    }
 };
 
 LiveHistory::LiveHistory(std::shared_ptr<PieceHistory const> base, fs::path const& spool, fs::path const& spool_key) : impl_(std::make_unique<Impl>()) {
@@ -587,9 +663,7 @@ std::vector<Bytes> LiveHistory::objects(std::vector<Bytes> const& keys, std::uin
             else { rest.push_back(keys[i]); where.push_back(i); }
         }
     }
-    // By ledger, so each chunk is decoded once while it is in the cache.
-    std::sort(tail.begin(), tail.end(), [](auto const& a, auto const& b) { return version_ledger(a.second.version) < version_ledger(b.second.version); });
-    for (auto const& [i, found] : tail) out[i] = m.value(keys[i], found);
+    if (auto failed = m.read_values(keys, tail, [&](std::size_t i, Bytes&& value) { out[i] = std::move(value); })) std::rethrow_exception(failed);
     auto base = m.base->objects(rest, m.base_last);
     for (std::size_t j = 0; j < where.size(); ++j) out[where[j]] = std::move(base[j]);
     return out;
@@ -930,7 +1004,19 @@ void follow_tail(fs::path const& dir, fs::path const& tail, fs::path const& tail
     }).detach();
 }
 bool LiveHistory::has_nft_state() const { return impl_->base->has_nft_state(); }
-Json LiveHistory::cache_stats() const { return impl_->base->cache_stats(); }
+Json LiveHistory::cache_stats() const {
+    auto& m = *impl_;
+    auto stats = m.base->cache_stats();
+    if (!stats.is_object()) stats = Json::object();
+    std::uint64_t entries = 0, bytes = 0;
+    for (auto& shard : m.values) { std::lock_guard lock(shard.mutex); entries += shard.order.size(); bytes += shard.bytes; }
+    std::uint64_t chunks = 0, chunk_bytes = 0;
+    { std::lock_guard lock(m.cache_mutex); chunks = m.cache.size(); chunk_bytes = m.cache_bytes; }
+    stats["tail"] = {{"chunk_decodes", m.chunk_decodes.load()}, {"chunks_cached", chunks}, {"chunks_bytes", chunk_bytes},
+        {"values", {{"hits", m.value_hits.load()}, {"misses", m.value_misses.load()}, {"entries", entries}, {"bytes", bytes},
+                    {"limit", Impl::value_cache_limit}}}};
+    return stats;
+}
 std::vector<Json> LiveHistory::nfts(std::vector<Bytes> const& ids, std::uint32_t seq) const {
     if (seq <= impl_->base_last) return impl_->base->nfts(ids, seq);
     std::vector<Json> out;
@@ -971,8 +1057,20 @@ std::optional<std::vector<Bytes>> LiveHistory::nfts_by_issuer(Bytes const& issue
     for (auto const& [entry, id] : merged) { if (out.size() == limit) break; out.push_back(id); }
     return out;
 }
+// The base's loads, and the tail's versions of `keys` read into the value cache (a walk reads
+// them next, one by one); a failure is left for that read.
 void LiveHistory::prefetch(std::vector<Bytes> const& keys, std::uint32_t seq) const {
-    impl_->base->prefetch(keys, std::min(seq, impl_->base_last));
+    auto& m = *impl_;
+    m.base->prefetch(keys, std::min(seq, m.base_last));
+    if (seq <= m.base_last || keys.size() < 2) return;
+    std::vector<std::pair<std::size_t, Impl::Found>> tail;
+    {
+        std::shared_lock lock(m.mutex);
+        if (seq > m.last) return;
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            if (keys[i].size() == 32) if (auto found = m.find(keys[i], seq); found && found->chunk) tail.emplace_back(i, std::move(*found));
+    }
+    (void)m.read_values(keys, tail, [](std::size_t, Bytes&&) {});
 }
 // The keys after `after` and before `end` in `seq`'s state: the base's, with the tail's changes
 // since its last ledger applied (a key the tail deleted is left out, one it created put in).

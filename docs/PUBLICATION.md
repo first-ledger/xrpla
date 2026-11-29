@@ -321,7 +321,15 @@ segments and snapshot blocks stay in bounded caches, sized by
 `xrpla serve --cache-mb` (`[storage] cache_mb`; default a quarter of memory, between
 3,072 and 65,536 MB: 30% pages, 60% open segments, 10% snapshot blocks);
 `xrpla_cache_stats` (not a rippled method) reports their hit rates and the time spent
-loading. These measurements predate that default.
+loading. These measurements predate that default. A server with a live tail (ledgers not yet
+in the cache's pieces, read from the spool) also keeps up to 512 MB of the object values it
+read from the tail's chunks, by key and version; `xrpla_cache_stats` reports them under `tail`.
+An object unchanged since a read's snapshot is looked for in every piece after it, so each
+piece busy enough to be searched thousands of times gets a Bloom filter of its object keys
+(12 bits per key, about 7 MB for a 50,000-ledger mainnet piece, built in a fraction of a
+second), and a lookup skips the pieces that never changed the object. The filters share
+256 MB, the least recently used dropped first; `xrpla_cache_stats` reports them under
+`key_filters`.
 
 `nft_info` for a token with hundreds of offers since the snapshot answers in
 27 ms from a fresh process.

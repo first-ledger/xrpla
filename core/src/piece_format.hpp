@@ -284,6 +284,10 @@ public:
         }
         return records_.size();
     }
+    // Each record's key, in order: one pass over the records (PieceHistory's key filters).
+    template<class F> void each_key(F const& f) const {
+        for (U offset = 0; offset < records_.size();) { auto r = at(offset); f(r->key); offset = r->next; }
+    }
     std::optional<Record> find(V key) const {
         if (key.size() != width_) return std::nullopt;
         auto r = at(seek(key, false));

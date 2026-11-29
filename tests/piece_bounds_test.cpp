@@ -83,3 +83,22 @@ TEST(SeededKeyHash, EveryByteCountsForEitherByteType) {
     }
     EXPECT_EQ(seen.size(), 33U);
 }
+// A range's key filter never turns away a key the range holds, passes few it does not, and
+// passes any key of another width (it holds 32-byte object keys only).
+TEST(KeyFilter, HoldsEveryKeyAddedAndFewOthers) {
+    std::mt19937_64 random(7);
+    auto key = [&] { std::string k(32, '\0'); for (std::size_t i = 0; i < 32; i += 8) { auto w = random(); std::memcpy(k.data() + i, &w, 8); } return k; };
+    std::vector<std::string> held(50'000);
+    for (auto& k : held) k = key();
+    // Keys sharing a long prefix, as a book's quality directories do.
+    for (std::size_t i = 0; i < 1000; ++i) { auto k = held[0]; k[31] = static_cast<char>(i); k[30] = static_cast<char>(i >> 8); held.push_back(k); }
+    KeyFilter filter(held.size(), [&](auto const& add) { for (auto const& k : held) add(k); });
+    for (auto const& k : held) ASSERT_TRUE(filter.may_hold(k));
+    std::size_t passed = 0, tried = 200'000;
+    for (std::size_t i = 0; i < tried; ++i) passed += filter.may_hold(key());
+    EXPECT_LT(passed, tried / 50);  // about 0.5% expected; 2% is far outside chance
+    EXPECT_TRUE(filter.may_hold(std::string(20, 'x')));
+    EXPECT_LE(filter.bytes(), held.size() * KeyFilter::bits_per_key / 8 + 1024);
+    KeyFilter empty(0, [](auto const&) {});
+    EXPECT_FALSE(empty.may_hold(held[0]));
+}
