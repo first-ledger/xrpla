@@ -26,7 +26,7 @@ elsewhere (see [Forwarding](#forwarding-submit-and-other-current-ledger-methods)
 | Publication | one from the [approved list](../reference/publications.md) installed with XRPLA (`xrpla publications` lists them: `xrpla-mainnet` for mainnet), or another publication's base URL, `<PUBLICATION_URL>`, and publisher key, `<PUBLISHER_KEY>` (64 hex characters) |
 
 > TODO(maintainer): publish the `xrpla-mainnet` publisher key
-> (`1b4adf5cccad231179f5eaad2ede3f1927908d9cee0966f0b559a617264e6ce6`) somewhere users can check it
+> (`8c66d76534e7e94787cb293114614c5cce9c79677ec9ac309ef0caf67947c120`) somewhere users can check it
 > independently of this repository, and link it from the entry's homepage.
 
 **Time.** The first start downloads about 1.2 TB and builds the local query indexes. From R2

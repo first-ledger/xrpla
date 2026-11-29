@@ -214,6 +214,33 @@ class Push(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'publisher key differs'): self.quiet_push()
         self.assertEqual(sorted(self.s3.objects), ['publisher.pub'])
 
+    def test_a_key_change_is_only_from_the_key_the_remote_is_signed_with(self):
+        # The remote holds generation 3 under the old key; the local bucket signs generation 4
+        # under a new one. Refused without --previous-key, with another key, and when the remote
+        # generation does not verify under it; then pushed, publisher.pub replaced.
+        from fast_archive import Signer
+        signer = Signer(); seeds = Path(self.tmp.name)
+        (seeds / 'old.seed').write_bytes(b'o' * 32); (seeds / 'new.seed').write_bytes(b'n' * 32)
+        old, _ = signer.sign(b'', seeds / 'old.seed'); new, _ = signer.sign(b'', seeds / 'new.seed')
+        write(self.root, 'publisher.pub', old)
+        name = 'catalog/00000003.json'
+        write(self.root, name + '.sig', signer.sign((self.root / name).read_bytes(), seeds / 'old.seed')[1])
+        self.quiet_push()
+        self.assertEqual(self.s3.objects['publisher.pub'], old)
+        write(self.root, 'publisher.pub', new)
+        self.catalog['generation'] = 4; generation_of(self.root, self.catalog)
+        before = dict(self.s3.objects)
+        with self.assertRaisesRegex(ValueError, 'publisher key differs.*--previous-key'): self.quiet_push()
+        with self.assertRaisesRegex(ValueError, 'not --previous-key'): self.quiet_push(previous_key=new)
+        self.s3.objects[name + '.sig'] = b'x' * 64
+        with self.assertRaisesRegex(ValueError, 'signature differs'): self.quiet_push(previous_key=old)
+        self.s3.objects[name + '.sig'] = before[name + '.sig']
+        self.assertEqual(self.s3.objects, before)
+        self.quiet_push(previous_key=old)
+        self.assertEqual(self.s3.objects['publisher.pub'], new)
+        self.assertEqual(json.loads(self.s3.objects['catalog/current.json'])['generation'], 4)
+        self.assertEqual(self.quiet_push()['uploaded'], 0)  # the new key is now the remote's
+
     def test_retired_objects_stay_remotely_through_their_grace_period(self):
         self.quiet_push()
         # Generation 4 retires the piece (as when a bundle covers it), and its local copy goes early.
