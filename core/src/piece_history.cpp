@@ -11,6 +11,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -1014,14 +1015,58 @@ struct PieceHistory::Impl {
 
 namespace {
 std::atomic<std::size_t> cache_megabytes{3072};
-std::atomic<std::size_t> cache_limit_bytes{0};  // 0 until the host lowers it; histories opened later honor it
+// 0 until the host lowers it; histories opened later honor it. Written with the open budgets'
+// limits under `cache_limit_mutex`, and read under it by a history opening, so a history that
+// opens while the watcher moves the limit cannot keep the one before.
+std::atomic<std::size_t> cache_limit_bytes{0};
+std::mutex cache_limit_mutex;
 std::atomic<unsigned> warm_count{0};  // only `serve` warms: a one-shot command would exit mid-warm
+// The watcher's last state and reading, for xrpla_cache_stats. `pressure_watching` is set once it runs.
+std::atomic<bool> pressure_watching{false}, pressure_last_pressured{false};
+std::atomic<std::uint64_t> pressure_active{0}, pressure_ceiling{0}, pressure_configured{0}, pressure_last_available{0};
+std::atomic<std::uint64_t> pressure_steps_down{0}, pressure_steps_up{0};
 }
 void configure_piece_caches(std::size_t megabytes, unsigned warm_segments) {
     if (megabytes < 256) throw Error("Piece cache budget must be at least 256 MB");
     cache_megabytes = megabytes; warm_count = warm_segments;
 }
+std::optional<MemoryStall> parse_memory_pressure(std::string_view text) {
+    // "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=...": the avg10 of each line.
+    MemoryStall stall;
+    bool some = false;
+    while (!text.empty()) {
+        auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        double* into = line.starts_with("some ") ? &stall.some : line.starts_with("full ") ? &stall.full : nullptr;
+        if (!into) continue;
+        auto at = line.find("avg10=");
+        if (at == std::string_view::npos) continue;
+        auto value = std::string(line.substr(at + 6, line.find(' ', at) - at - 6));
+        char* parsed = nullptr;
+        *into = std::strtod(value.c_str(), &parsed);
+        if (parsed == value.c_str()) return std::nullopt;
+        if (into == &stall.some) some = true;
+    }
+    if (!some) return std::nullopt;
+    return stall;
+}
+bool stall_is_pressure(MemoryStall stall) {
+    return stall.some >= memory_stall_some_percent || stall.full >= memory_stall_full_percent;
+}
+std::uint64_t cgroup_headroom(std::uint64_t limit, std::uint64_t usage, std::uint64_t inactive_file) {
+    auto working = usage - std::min(usage, inactive_file);
+    return working >= limit ? 0 : limit - working;
+}
 namespace {
+std::string read_small_file(std::string const& path) {
+    std::ifstream in(path);
+    if (!in) return {};
+    std::string text(4096, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    return text;
+}
 std::optional<std::uint64_t> read_u64_file(std::string const& path) {
     std::ifstream in(path);
     std::string text;
@@ -1031,61 +1076,88 @@ std::optional<std::uint64_t> read_u64_file(std::string const& path) {
     if (ec != std::errc{} || end != text.data() + text.size()) return std::nullopt;
     return value;
 }
-// "some avg10=0.00 avg60=...": a non-zero avg10 is a stall during the last 10 seconds.
-bool pressure_stalled(std::string const& path) {
+// One "key value" line of a memory.stat file.
+std::optional<std::uint64_t> read_stat(std::string const& path, std::string_view wanted) {
     std::ifstream in(path);
-    std::string kind, word;
-    if (!(in >> kind) || kind != "some") return false;
-    while (in >> word) {
-        constexpr std::string_view key = "avg10=";
-        if (!word.starts_with(key)) continue;
-        auto value = std::string_view(word).substr(key.size());
-        return value.find_first_not_of("0.") != std::string_view::npos;
-    }
-    return false;
+    std::string key;
+    unsigned long long value = 0;
+    while (in >> key >> value)
+        if (key == wanted) return value;
+    return std::nullopt;
 }
-// cgroup v2 ("0::/path") or, failing that, the v1 memory controller. Empty when neither is listed.
-std::string cgroup_memory_dir() {
+// The process's memory cgroup: the v1 memory controller's when there is one (a v1 or hybrid
+// host, where the v2 line names a hierarchy without that controller), else the v2 hierarchy's.
+struct MemoryCgroup {
+    std::string root, path;  // the controller's mount and the cgroup within it ("/" for the root)
+    bool v1 = false;
+};
+std::optional<MemoryCgroup> memory_cgroup() {
     std::ifstream in("/proc/self/cgroup");
-    std::string line, v1;
-    while (std::getline(in, line)) {
-        if (line.starts_with("0::")) {
-            auto rel = line.substr(3);
-            if (rel.empty() || rel == "/") return "/sys/fs/cgroup";
-            if (!rel.starts_with('/')) rel.insert(rel.begin(), '/');
-            return "/sys/fs/cgroup" + rel;
+    std::optional<std::string> v1, v2;
+    for (std::string line; std::getline(in, line);) {
+        // "id:controllers:path"
+        auto first = line.find(':'), second = first == std::string::npos ? first : line.find(':', first + 1);
+        if (second == std::string::npos) continue;
+        auto controllers = std::string_view(line).substr(first + 1, second - first - 1);
+        auto path = line.substr(second + 1);
+        if (path.empty() || path.front() != '/') path.insert(path.begin(), '/');
+        if (line.starts_with("0::")) v2 = path;
+        for (std::size_t at = 0; at <= controllers.size();) {
+            auto end = std::min(controllers.find(',', at), controllers.size());
+            if (controllers.substr(at, end - at) == "memory") v1 = path;
+            at = end + 1;
         }
-        if (auto at = line.find(":memory:"); at != std::string::npos) v1 = line.substr(at + 8);
     }
-    if (v1.empty()) return {};
-    if (v1 == "/") return "/sys/fs/cgroup/memory";
-    if (!v1.starts_with('/')) v1.insert(v1.begin(), '/');
-    return "/sys/fs/cgroup/memory" + v1;
+    if (v1) return MemoryCgroup{"/sys/fs/cgroup/memory", *v1, true};
+    if (v2) return MemoryCgroup{"/sys/fs/cgroup", *v2, false};
+    return std::nullopt;
 }
-// Pages swapped in since the previous call. The first call only records the counter: swap already
-// occupied is not pressure, and a process start must not treat the boot total as a new swap-in.
-bool swap_ins_since_last_sample() {
+// The smallest headroom of the cgroup and every ancestor with a limit (a systemd slice's
+// MemoryMax is on a parent of the service's own cgroup). Page cache charged to a cgroup counts in
+// its usage, and a process reading files keeps that usage near the limit, so its inactive file
+// pages, which reclaim takes first, are not counted as used. A cgroup path not under the mount
+// (a container without its own cgroup namespace sees the host's path) is walked up to one that
+// is. nullopt: no limit anywhere.
+std::optional<std::uint64_t> cgroup_headroom_now(MemoryCgroup const& group) {
+    std::optional<std::uint64_t> least;
+    for (auto path = group.path;;) {
+        auto dir = group.root + (path == "/" ? "" : path);
+        std::optional<std::uint64_t> limit;
+        std::optional<std::uint64_t> usage;
+        std::uint64_t inactive = 0;
+        if (group.v1) {
+            limit = read_u64_file(dir + "/memory.limit_in_bytes");
+            if (limit && *limit >= (std::uint64_t{1} << 62)) limit.reset();  // v1's "no limit" is the page counter's maximum
+            usage = read_u64_file(dir + "/memory.usage_in_bytes");
+            inactive = read_stat(dir + "/memory.stat", "total_inactive_file").value_or(0);
+        } else {
+            limit = read_u64_file(dir + "/memory.max");
+            // memory.high throttles and reclaims above it: as good as a limit for a cache.
+            if (auto high = read_u64_file(dir + "/memory.high"); high && (!limit || *high < *limit)) limit = high;
+            usage = read_u64_file(dir + "/memory.current");
+            inactive = read_stat(dir + "/memory.stat", "inactive_file").value_or(0);
+        }
+        if (limit && usage) {
+            auto room = cgroup_headroom(*limit, *usage, inactive);
+            if (!least || room < *least) least = room;
+        }
+        if (path == "/") break;
+        auto slash = path.rfind('/');
+        path = slash == 0 ? "/" : path.substr(0, slash);
+    }
+    return least;
+}
+std::optional<std::uint64_t> swap_ins_total() {
     std::ifstream in("/proc/vmstat");
     std::string key;
     unsigned long long pages = 0;
-    bool found = false;
-    while (in >> key) {
-        if (key == "pswpin") {
-            in >> pages;
-            found = true;
-            break;
-        }
-        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-    }
-    if (!found) return false;
-    static std::uint64_t last = 0;
-    static bool have = false;
-    auto now = static_cast<std::uint64_t>(pages);
-    bool rose = have && now > last;
-    last = now;
-    have = true;
-    return rose;
+    while (in >> key >> pages)
+        if (key == "pswpin") return pages;
+    return std::nullopt;
 }
+// Reads the host. Swap-ins are counted between calls (only the watcher calls it): the first call
+// only records the counter, as swap already occupied is not pressure and the boot total is not
+// a new swap-in.
 HostMemory host_memory() {
     HostMemory mem;
     std::ifstream in("/proc/meminfo");
@@ -1097,19 +1169,22 @@ HostMemory host_memory() {
         }
         in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
-    if (auto dir = cgroup_memory_dir(); !dir.empty()) {
-        // memory.max is "max" when the cgroup has no limit. A headroom of 0 is the limit itself.
-        if (auto max = read_u64_file(dir + "/memory.max")) {
-            if (auto current = read_u64_file(dir + "/memory.current")) {
-                auto headroom = *current >= *max ? std::uint64_t{0} : *max - *current;
-                if (!headroom) mem.pressured = true;
-                else if (!mem.available || headroom < mem.available) mem.available = headroom;
-            }
+    if (auto group = memory_cgroup()) {
+        if (auto room = cgroup_headroom_now(*group)) {
+            if (!*room) mem.pressured = true;
+            else if (!mem.available || *room < mem.available) mem.available = *room;
         }
-        if (pressure_stalled(dir + "/memory.pressure")) mem.pressured = true;
+        if (!group->v1) {
+            auto dir = group->root + (group->path == "/" ? "" : group->path);
+            if (auto stall = parse_memory_pressure(read_small_file(dir + "/memory.pressure")); stall && stall_is_pressure(*stall)) mem.pressured = true;
+        }
     }
-    if (pressure_stalled("/proc/pressure/memory")) mem.pressured = true;
-    if (swap_ins_since_last_sample()) mem.pressured = true;
+    if (auto stall = parse_memory_pressure(read_small_file("/proc/pressure/memory")); stall && stall_is_pressure(*stall)) mem.pressured = true;
+    static std::optional<std::uint64_t> last_swap_ins;
+    if (auto now = swap_ins_total()) {
+        if (last_swap_ins && *now >= *last_swap_ins && *now - *last_swap_ins >= swap_in_pressure_pages) mem.pressured = true;
+        last_swap_ins = now;
+    }
     return mem;
 }
 }
@@ -1122,11 +1197,15 @@ CachePressure cache_pressure_step(CachePressure state, HostMemory mem) {
     // 16 GiB still serves mainnet, slower (measured at an eighth of a 128 GiB host). A cache the
     // operator set below that is already the floor: pressure does not cut it further.
     auto floor = std::min(state.configured, std::uint64_t{16} << 30);
+    constexpr auto low = std::uint64_t{6} << 30;
     // `available` of 0 was not read. It is not treated as an empty host.
-    bool tight = mem.pressured || (mem.available && mem.available < (std::uint64_t{6} << 30));
+    bool short_of_room = mem.available && mem.available < low;
+    bool tight = mem.pressured || short_of_room;
     bool calm = !mem.pressured && mem.available >= (std::uint64_t{16} << 30);
     if (tight && state.active > floor) {
         auto step = std::max<std::uint64_t>(std::uint64_t{1} << 30, state.active / 8);
+        // Short of the margin: what it is short of goes at once, not an eighth every 10 s.
+        if (short_of_room) step = std::max(step, low - mem.available);
         state.active = state.active < floor + step ? floor : state.active - step;
         state.ceiling = state.active;  // do not grow straight back to the size that was under pressure
         state.calm = 0;
@@ -1150,6 +1229,7 @@ CachePressure cache_pressure_step(CachePressure state, HostMemory mem) {
     return state;
 }
 void apply_piece_cache_limit(std::size_t bytes) {
+    std::lock_guard limit_lock(cache_limit_mutex);
     cache_limit_bytes.store(bytes);
     std::vector<std::shared_ptr<Budget>> open;
     {
@@ -1160,6 +1240,14 @@ void apply_piece_cache_limit(std::size_t bytes) {
     }
     for (auto const& budget : open) budget->apply_limit(bytes);
 }
+void release_freed_memory();  // operations.hpp
+namespace {
+Json cache_pressure_stats() {
+    if (!pressure_watching) return nullptr;
+    return {{"cache_mb", pressure_active >> 20}, {"ceiling_mb", pressure_ceiling >> 20}, {"configured_mb", pressure_configured >> 20},
+            {"available_mb", pressure_last_available >> 20}, {"pressured", pressure_last_pressured.load()},
+            {"steps_down", pressure_steps_down.load()}, {"steps_up", pressure_steps_up.load()}};
+}
 void log_cache_pressure(CachePressure const& state, HostMemory mem) {
     std::cerr << Json{{"event", "cache_pressure"}, {"cache_mb", state.active >> 20},
                       {"ceiling_mb", state.ceiling >> 20}, {"configured_mb", state.configured >> 20},
@@ -1167,15 +1255,23 @@ void log_cache_pressure(CachePressure const& state, HostMemory mem) {
               << std::endl;
 }
 // One step. Returns the state to keep. Logs when the budget moves. Reads the host once, so a
-// swap-in during the step is not consumed by the log line.
+// swap-in during the step is not consumed by the log line. A step down hands what the caches
+// shed to the system at once: jemalloc would otherwise keep those pages until they decay, while
+// the host is short of them.
 CachePressure step_cache_pressure(CachePressure state) {
     auto mem = host_memory();
     auto next = cache_pressure_step(state, mem);
     if (next.active != state.active) {
         apply_piece_cache_limit(static_cast<std::size_t>(next.active));
+        if (next.active < state.active) { ++pressure_steps_down; release_freed_memory(); }
+        else ++pressure_steps_up;
         log_cache_pressure(next, mem);
     }
+    pressure_active = next.active; pressure_ceiling = next.ceiling; pressure_configured = next.configured;
+    pressure_last_available = mem.available; pressure_last_pressured = mem.pressured;
+    pressure_watching = true;
     return next;
+}
 }
 void watch_piece_cache_pressure() {
     static std::once_flag once;
@@ -1204,13 +1300,14 @@ PieceHistory::PieceHistory(fs::path const& cache) : impl_(std::make_unique<Impl>
     // budget is the directory's, shared with the history this one replaces (open_piece_history).
     std::size_t budget = cache_megabytes.load() << 20;
     m.budget = shared_budget(cache);
-    m.budget->total = budget;
-    // A history opened while the host has already lowered the budget keeps that limit. One
-    // sharing the directory's budget does not raise a limit a previous history is under.
-    auto limit = cache_limit_bytes.load();
-    if (!limit || limit > budget) limit = budget;
-    auto had = m.budget->limit.load();
-    m.budget->limit = had && had < limit ? had : limit;
+    {
+        // A history opened while the host has lowered the budget keeps that limit. Under the
+        // watcher's lock, so the limit it sets is the one it last applied to every budget.
+        std::lock_guard lock(cache_limit_mutex);
+        m.budget->total = budget;
+        auto limit = cache_limit_bytes.load();
+        m.budget->limit = !limit || limit > budget ? budget : limit;
+    }
     m.pages.capacity(budget / 10 * 3);
     m.archives.capacity(budget / 10 * 6);
     m.blocks.capacity(budget / 10);
@@ -1909,7 +2006,7 @@ Json PieceHistory::cache_stats() const {
                               {"mean_bytes", m.dictionaries ? m.dictionary_bytes / m.dictionaries : 0},
                               {"slots", openings.size}, {"loading", openings.loading.load()},
                               {"memory_waits", openings.memory_waits.load()}, {"wait_ms", ms(openings.wait_ns)}}},
-            {"open_segments", open}, {"allocator", allocator_stats()}};
+            {"open_segments", open}, {"pressure", cache_pressure_stats()}, {"allocator", allocator_stats()}};
 }
 
 void PieceHistory::retire() const {

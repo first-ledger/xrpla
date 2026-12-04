@@ -171,6 +171,42 @@ TEST(CachePressure, GrowsBackOneGibibyteAfterTheHostStaysComfortable) {
     EXPECT_EQ(next.calm, 1u);
 }
 
+TEST(CachePressure, ShortOfRoomGivesBackTheShortfallAtOnce) {
+    // 1 GiB available is 5 GiB short of the 6 GiB margin: more than an eighth of 32 GiB.
+    CachePressure state = full_cache();
+    state.active = state.ceiling = 32ull << 30;
+    auto next = cache_pressure_step(state, HostMemory{1ull << 30, false});
+    EXPECT_EQ(next.active, 27ull << 30);
+    // A stall alone keeps the eighth.
+    EXPECT_EQ(cache_pressure_step(state, HostMemory{20ull << 30, true}).active, 28ull << 30);
+}
+
+TEST(MemoryPressure, ReadsBothAverages) {
+    auto stall = parse_memory_pressure(
+        "some avg10=12.50 avg60=3.00 avg300=1.00 total=123456\n"
+        "full avg10=0.75 avg60=0.10 avg300=0.00 total=789\n");
+    ASSERT_TRUE(stall);
+    EXPECT_DOUBLE_EQ(stall->some, 12.5);
+    EXPECT_DOUBLE_EQ(stall->full, 0.75);
+    EXPECT_FALSE(parse_memory_pressure(""));
+    EXPECT_FALSE(parse_memory_pressure("max\n"));
+}
+
+TEST(MemoryPressure, SmallStallsFromPageCacheReclaimAreNotPressure) {
+    EXPECT_FALSE(stall_is_pressure({0.01, 0}));
+    EXPECT_FALSE(stall_is_pressure({4.2, 0.5}));
+    EXPECT_TRUE(stall_is_pressure({memory_stall_some_percent, 0}));
+    EXPECT_TRUE(stall_is_pressure({3, memory_stall_full_percent}));
+}
+
+TEST(CgroupHeadroom, InactivePageCacheIsNotUsed) {
+    // A 64 GiB limit, usage at 63 GiB of which 40 GiB is inactive page cache: 41 GiB of room.
+    EXPECT_EQ(cgroup_headroom(64ull << 30, 63ull << 30, 40ull << 30), 41ull << 30);
+    EXPECT_EQ(cgroup_headroom(64ull << 30, 63ull << 30, 0), 1ull << 30);
+    EXPECT_EQ(cgroup_headroom(64ull << 30, 70ull << 30, 1ull << 30), 0u);
+    EXPECT_EQ(cgroup_headroom(64ull << 30, 1ull << 30, 2ull << 30), 64ull << 30);  // inactive above usage
+}
+
 TEST(CachePressure, DoesNotGrowPastTheConfiguredBudget) {
     CachePressure state = full_cache();
     state.calm = 29;

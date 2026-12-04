@@ -414,15 +414,21 @@ more than the cache (requests in flight, key lookup maps, the allocator's own), 
 shared with other services should leave that room. While serving, a budget above 16 GiB steps
 down when the host is under memory pressure and grows back after the host stays comfortable. The
 default is a quarter of memory and at most 64 GiB, so that step runs only on a machine with more
-than 64 GiB of RAM, or when `cache_mb` is set above 16 GiB. Pressure is a memory stall
-(`/proc/pressure/memory`, or the cgroup's `memory.pressure` when the process is in a cgroup) or
-pages swapped in since the last sample (`pswpin` in `/proc/vmstat`), or under 6 GiB still
-available. Available memory is `MemAvailable`, or the cgroup's `memory.max` minus `memory.current`
-when that headroom is smaller. Swap that is only occupied does not count: Linux does not free it
-until those pages are touched. After five minutes with no pressure and at least 16 GiB available,
-the budget grows by 1 GiB at a time, never past what was configured. The first step runs before
-the history opens, so a restart on a pressured host does not fill the configured cache and then
-shed it. `xrpla_cache_stats` reports the cache's use,
+than 64 GiB of RAM, or when `cache_mb` is set above 16 GiB. Pressure is a memory stall of at
+least 10% of the last 10 s for some task or 2% for every task (`/proc/pressure/memory`, or the
+cgroup's `memory.pressure`), at least 1024 pages swapped in since the last sample (`pswpin` in
+`/proc/vmstat`), or under 6 GiB still available. The small stalls of the kernel reclaiming page
+cache while the server reads segment files do not count. Available memory is `MemAvailable`, or
+the least room of the process's memory cgroup and its parents with a limit (v2 `memory.max` or
+`memory.high`, v1 `memory.limit_in_bytes`) when that is smaller; a cgroup's inactive page cache
+counts as room, since the kernel reclaims it first. Swap that is only occupied does not count:
+Linux does not free it until those pages are touched. Each step under pressure cuts an eighth
+of the budget, or what available memory is short of 6 GiB when that is more, and hands what the
+cache freed back to the system at once. After five minutes with no pressure and at least 16 GiB
+available, the budget grows by 1 GiB at a time, never past what was configured. The first step
+runs before the history opens, so a restart on a pressured host does not fill the configured
+cache and then shed it. `xrpla_cache_stats` reports the watcher's state under `pressure`, and
+the cache's use,
 what the open segments hold by part, and on Linux the allocator's own figures. A sync keeps what
 the cache holds for every piece it keeps (each cache's `adopted` counts what the last one carried
 over), so a server following a live publication does not decode its history again every few minutes.
