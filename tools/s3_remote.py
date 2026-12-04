@@ -455,10 +455,13 @@ def conditional_on(name, held, tag):
     return tag
 
 
-def push(bucket_root, s3, adopt=False):
+def push(bucket_root, s3, adopt=False, previous_key=None):
     """Upload and verify everything the current local generation needs, then publish it remotely.
     With `adopt`, a remote pointer no push from this bucket recorded is taken as it is: every
-    remote object the local catalog does not name is kept through the longest grace period."""
+    remote object the local catalog does not name is kept through the longest grace period.
+    With `previous_key` (32 raw bytes), the publication moves to the local publisher key: only if
+    the remote publisher.pub is that key and the generation the remote pointer names verifies
+    under it, so a key change is always from the key readers have trusted until now."""
     root = Path(bucket_root); pointer = json.loads((root / 'catalog/current.json').read_bytes())
     before, etag = remote_pointer(s3)
     if before and before['generation'] > pointer['generation']:
@@ -473,8 +476,18 @@ def push(bucket_root, s3, adopt=False):
     aborted = s3.abort_incomplete_uploads()
     remote = set(s3.list()); known = verified_remotely(root)
     key = hashlib.sha256((root / 'publisher.pub').read_bytes()).hexdigest()
+    rekey = False
     if 'publisher.pub' in remote and known.get('publisher.pub') != key and s3.sha256('publisher.pub') != key:
-        raise ValueError('The remote publisher key differs from the local one; is another publisher using this prefix?')
+        if previous_key is None:
+            raise ValueError('The remote publisher key differs from the local one; is another publisher using this prefix? '
+                             '(to move the publication to a new key, push with --previous-key OLD_KEY)')
+        if s3.get('publisher.pub') != previous_key: raise ValueError('The remote publisher key is not --previous-key')
+        if not before: raise ValueError('A key change needs a remote generation signed with --previous-key')
+        held = s3.get(before['object'])
+        if hashlib.sha256(held).hexdigest() != before['sha256']: raise ValueError('The remote pointer differs from its generation')
+        from fast_archive import Signer  # here alone: readers of this module need no signing library
+        Signer().verify(held, s3.get(before['object'] + '.sig'), previous_key)
+        rekey = True
     # What the generation the remote pointer names depends on: its readers may be fetching it now.
     previous = dict(remote_catalog_objects(s3, before, remote)) if before and before != pointer else {}
     objects = catalog_objects(root, catalog); named = {name for name, _ in objects}
@@ -495,7 +508,8 @@ def push(bucket_root, s3, adopt=False):
         # before pushes kept a record): kept when intact, replaced otherwise. Never by bytes other
         # than those the remote generation names for it: its readers would find them differing.
         if name not in remote or s3.sha256(name) != sha:
-            if previous.get(name, sha) != sha:
+            # On a key change the publisher key itself is replaced: readers never trust the copy here.
+            if previous.get(name, sha) != sha and not (rekey and name == 'publisher.pub'):
                 raise ValueError(f"Remote generation {before['generation']} names {name} with other bytes than this publication's, and its "
                                  "readers may be fetching them: an object it uses is never replaced. To replace a publication, push it to a fresh prefix")
             s3.put_file(name, root / name)
@@ -574,7 +588,13 @@ def main():
     p.add_argument('command', choices=('push',)); p.add_argument('--bucket', type=Path, required=True, help='local publication bucket')
     p.add_argument('--adopt-remote', action='store_true', help='take a remote pointer no push from this bucket recorded as it is (its records '
                    'lost): every remote object the local catalog does not name is kept through the longest grace period')
+    p.add_argument('--previous-key', help='move the publication to the local publisher key from this one (a key file, or 64 hex '
+                   'characters): the remote publisher.pub must be it and the remote generation must verify under it')
     a = p.parse_args()
+    previous = None
+    if a.previous_key:
+        previous = Path(a.previous_key).read_bytes() if Path(a.previous_key).is_file() else a.previous_key.encode()
+        if len(previous) != 32: previous = bytes.fromhex(previous.decode().strip())
     # The bucket's publisher lock, as live_publisher.py's pushes take it: a publish run, a merge or
     # another push holding it is not pushed over. (fcntl is imported here alone: the store's client
     # above, which readers use too, needs none.)
@@ -582,7 +602,7 @@ def main():
     with open(a.bucket / '.publisher.lock', 'w') as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: raise SystemExit('A publisher, merge or push holds this bucket\'s lock: push once it is done') from None
-        push(a.bucket, S3.from_environment(), adopt=a.adopt_remote)
+        push(a.bucket, S3.from_environment(), adopt=a.adopt_remote, previous_key=previous)
 
 
 if __name__ == '__main__':

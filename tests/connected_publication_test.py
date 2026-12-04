@@ -171,6 +171,13 @@ rotate_seconds = 3
         # The publication's history plus the node's ledgers, as one range.
         self.assertLess(self.published, self.tip)
         self.compare_everything()
+        # Read again, the tail's objects come from its value cache (by key and version), alike.
+        before = call(self.port, 'xrpla_cache_stats', {})['tail']
+        self.assertGreater(before['values']['entries'], 0)
+        self.compare_everything()
+        after = call(self.port, 'xrpla_cache_stats', {})['tail']
+        self.assertGreater(after['values']['hits'], before['values']['hits'])
+        self.assertLessEqual(after['values']['bytes'], after['values']['limit'])
 
     def test_2_spool_rotates_to_the_publications_newer_snapshot(self):
         before = self.spool_snapshot()

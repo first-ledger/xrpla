@@ -43,7 +43,9 @@ public:
     bool lists_keys() const override { return true; }
     std::vector<Bytes> keys_between(std::uint32_t, Bytes const&, Bytes const&, unsigned) const override;
     std::optional<std::vector<Bytes>> book_directories(std::uint32_t, Bytes const&, Bytes const&, unsigned) const override;
-    Json cache_stats() const override;  // the base's: the tail decodes its chunks without these caches
+    // The base's caches, and `tail`: the tail's chunk decodes, its few decoded chunks, and its
+    // cache of object values read from them (by key and version).
+    Json cache_stats() const override;
 };
 // While set, RPC requests are answered from this history instead of the served directory.
 void use_live_history(std::shared_ptr<History const>);

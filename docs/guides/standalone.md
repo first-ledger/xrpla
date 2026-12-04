@@ -26,7 +26,7 @@ elsewhere (see [Forwarding](#forwarding-submit-and-other-current-ledger-methods)
 | Publication | one from the [approved list](../reference/publications.md) installed with XRPLA (`xrpla publications` lists them: `xrpla-mainnet` for mainnet), or another publication's base URL, `<PUBLICATION_URL>`, and publisher key, `<PUBLISHER_KEY>` (64 hex characters) |
 
 > TODO(maintainer): publish the `xrpla-mainnet` publisher key
-> (`1b4adf5cccad231179f5eaad2ede3f1927908d9cee0966f0b559a617264e6ce6`) somewhere users can check it
+> (`8c66d76534e7e94787cb293114614c5cce9c79677ec9ac309ef0caf67947c120`) somewhere users can check it
 > independently of this repository, and link it from the entry's homepage.
 
 **Time.** The first start downloads about 1.2 TB and builds the local query indexes. From R2
@@ -194,7 +194,11 @@ The defaults listen on 127.0.0.1 only. To answer other machines:
   `tls_cert` and `tls_key`; renewed certificates are picked up within a minute);
 - put a reverse proxy or rate limiter in front of public listeners. Behind a proxy on the same
   machine set `[serve] loopback_trusted = false` and limit clients at the proxy;
-- `max_connections` (1,024) and `max_connections_per_ip` (64) cap open connections.
+- `max_connections` (1,024) and `max_connections_per_ip` (64) cap open connections;
+- `[serve] admin = "HOST:PORT"` listens without the connection caps and without `tooBusy` on
+  the local lanes, for clients inside this organisation. It shares those lanes, keeps the
+  forwarded and `path_find` limits, and caps a WebSocket session at 256 MB queued and 1,024
+  ledgers. Bind it to loopback or a private address.
 
 See [Security model](../reference/security.md).
 

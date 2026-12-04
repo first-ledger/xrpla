@@ -30,7 +30,7 @@
 [[publication]]
 name = "xrpla-mainnet"
 network = "mainnet"
-publisher_key = "1b4adf5cccad231179f5eaad2ede3f1927908d9cee0966f0b559a617264e6ce6"
+publisher_key = "8c66d76534e7e94787cb293114614c5cce9c79677ec9ac309ef0caf67947c120"
 mirrors = ["https://xrpla-data.firstledger.net/mainnet"]
 first_ledger = 32570
 description = "Full XRP Ledger mainnet history, published by the XRPLA project"

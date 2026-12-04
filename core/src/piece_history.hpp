@@ -5,11 +5,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
 #include <optional>
 #include <random>
 #include <set>
 #include <string_view>
+#include <vector>
 
 namespace xrpla::core {
 // A hash of a 32-byte key (an object key, a transaction or ledger hash, an NFT ID, a padded
@@ -32,6 +35,40 @@ struct SeededKeyHash {
         static std::uint64_t const value = std::random_device{}() * 0x9E3779B97F4A7C15ull ^ std::random_device{}();
         return value;
     }
+};
+// Whether a set of 32-byte keys may hold a key: a split-block Bloom filter, 12 bits per key (about
+// 0.5% of absent keys pass). PieceHistory keeps one per range over its object table's keys, so a
+// key unchanged since a read's snapshot skips the ranges after it instead of searching each table
+// (Impl::newest_below). Never wrong about a key it holds. Keys of another width are not added and
+// always pass. Seeded (SeededKeyHash): clients choose the keys they ask about, and a key passed
+// wrongly costs only the search a filter saves.
+class KeyFilter {
+    std::vector<std::array<std::uint64_t, 8>> blocks_;
+    static std::uint64_t hash(std::string_view key) {
+        std::array<char, 32> k; std::memcpy(k.data(), key.data(), k.size());
+        return SeededKeyHash{}(k);
+    }
+    std::array<std::uint64_t, 8>& block(std::uint64_t h) { return blocks_[static_cast<std::size_t>((static_cast<unsigned __int128>(h) * blocks_.size()) >> 64)]; }
+    std::array<std::uint64_t, 8> const& block(std::uint64_t h) const { return const_cast<KeyFilter*>(this)->block(h); }
+    // One bit in each of the block's eight words, from bits of the hash the block choice used least.
+    static std::uint64_t bits(std::uint64_t h) { h ^= h >> 29; return h * 0xBF58476D1CE4E5B9ull; }
+public:
+    static constexpr std::uint64_t bits_per_key = 12;
+    // `keys` keys (for the size), each handed to the callback `each` takes.
+    template<class Each> KeyFilter(std::uint64_t keys, Each const& each) : blocks_(std::max<std::uint64_t>(1, (keys * bits_per_key + 511) / 512)) {
+        each([this](std::string_view key) {
+            if (key.size() != 32) return;
+            auto h = hash(key); auto g = bits(h); auto& b = block(h);
+            for (unsigned i = 0; i < 8; ++i) b[i] |= std::uint64_t(1) << ((g >> (6 * i)) & 63);
+        });
+    }
+    bool may_hold(std::string_view key) const {
+        if (key.size() != 32) return true;
+        auto h = hash(key); auto g = bits(h); auto const& b = block(h);
+        for (unsigned i = 0; i < 8; ++i) if (!(b[i] & (std::uint64_t(1) << ((g >> (6 * i)) & 63)))) return false;
+        return true;
+    }
+    std::size_t bytes() const { return sizeof(*this) + blocks_.capacity() * sizeof(blocks_[0]); }
 };
 // The work one key listing may do: the object table records and snapshot keys it looks at, live or
 // not. A listing walks every key any range since its base snapshot ever held between its bounds
@@ -203,4 +240,7 @@ std::vector<std::pair<Bytes, std::string>> page_tokens(std::string_view page);
 std::optional<std::pair<Bytes, Bytes>> mptoken_holder(std::string_view object);
 // A token's issuer (20 bytes) and its NFTs-by-issuer entry (piece_format.hpp, XQOX kind 2).
 std::pair<Bytes, Bytes> nft_issuer_entry(Bytes const& id);
+// Runs `tasks` on the calling thread and up to `most` - 1 threads of the shared pool piece reads
+// load on; returns the first failure once all have run.
+std::exception_ptr run_loads(std::vector<std::function<void()>> const& tasks, std::size_t most);
 }

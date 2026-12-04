@@ -576,7 +576,89 @@ struct Page : Charged {
     }
 };
 
+// A range's key filter (KeyFilter, over its object table), built once the range has been searched
+// as many times as its table has keys or 4,096, whichever is fewer: a build is one pass over the
+// keys, so a few lookups never pay for one, and a gateway_balances that searches a 50,000-ledger
+// mainnet piece (4.7 million keys, about 0.15 s and 7 MB to build) for each of an issuer's 260,000
+// trust lines skips it for all but the few the range changed. Every history's filters share
+// KeyFilters::limit; past it the one used least recently is dropped, and built again when needed.
+struct FilterSlot;
+struct KeyFilters {
+    static constexpr std::size_t limit = std::size_t(256) << 20;
+    static constexpr std::uint64_t build_after = 4096;
+    std::mutex mutex;
+    std::vector<FilterSlot*> holding;  // under `mutex`
+    std::atomic<std::size_t> bytes{0};
+    // Advanced by each build: a slot stamped with it was used since the last build. Eviction
+    // happens only at a build, so that order is the one it needs, and a use only reads the clock.
+    std::atomic<std::uint64_t> clock{1}, builds{0}, build_ns{0}, dropped{0};
+    static KeyFilters& shared() { static auto* filters = new KeyFilters; return *filters; }  // never destroyed: slots outlive static destruction
+    void install(FilterSlot& slot, std::shared_ptr<KeyFilter const> filter);
+    void forget(FilterSlot& slot);
+    Json stats();
+};
+struct FilterSlot {
+    std::atomic<std::shared_ptr<KeyFilter const>> filter;
+    std::atomic<std::uint64_t> searches{0}, used{0};
+    std::size_t held = 0;  // the filter's bytes, under KeyFilters::mutex
+    FilterSlot() = default;
+    FilterSlot(FilterSlot const&) = delete;
+    ~FilterSlot() { KeyFilters::shared().forget(*this); }
+    // Whether `table` may hold `key`: true without a filter, after building one when this search
+    // is the one that calls for it.
+    bool may_hold(Table const& table, V key) {
+        auto& all = KeyFilters::shared();
+        if (auto f = filter.load(std::memory_order_acquire)) {
+            if (auto now = all.clock.load(std::memory_order_relaxed); used.load(std::memory_order_relaxed) != now) used.store(now, std::memory_order_relaxed);
+            return f->may_hold(key);
+        }
+        auto after = std::min<std::uint64_t>(KeyFilters::build_after, std::max<std::uint64_t>(table.keys(), 1));
+        if (searches.fetch_add(1, std::memory_order_relaxed) + 1 != after) return true;
+        // One filter may not take more than a quarter of the limit (an old bundle of millions of ledgers).
+        if (table.keys() * KeyFilter::bits_per_key / 8 > KeyFilters::limit / 4) return true;
+        auto t = std::chrono::steady_clock::now();
+        std::shared_ptr<KeyFilter const> built;
+        try { built = std::make_shared<KeyFilter const>(table.keys(), [&](auto const& add) { table.each_key(add); }); }
+        catch (std::exception const&) { return true; }  // a damaged table: its searches report it
+        all.build_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count());
+        all.install(*this, built);
+        return built->may_hold(key);
+    }
+};
+void KeyFilters::install(FilterSlot& slot, std::shared_ptr<KeyFilter const> filter) {
+    std::lock_guard lock(mutex);
+    ++builds;
+    auto now = ++clock;
+    slot.held = filter->bytes();
+    bytes += slot.held;
+    slot.used = now;
+    slot.filter.store(std::move(filter), std::memory_order_release);
+    holding.push_back(&slot);
+    while (bytes > limit) {
+        auto oldest = holding.end();
+        for (auto it = holding.begin(); it != holding.end(); ++it)
+            if (*it != &slot && (oldest == holding.end() || (*it)->used.load() < (*oldest)->used.load())) oldest = it;
+        if (oldest == holding.end()) break;
+        auto* drop = *oldest;
+        drop->filter.store(nullptr, std::memory_order_release);
+        drop->searches = 0;  // built again after as many searches
+        bytes -= drop->held; drop->held = 0;
+        holding.erase(oldest);
+        ++dropped;
+    }
+}
+void KeyFilters::forget(FilterSlot& slot) {
+    std::lock_guard lock(mutex);
+    if (auto it = std::find(holding.begin(), holding.end(), &slot); it != holding.end()) { bytes -= slot.held; slot.held = 0; holding.erase(it); }
+}
+Json KeyFilters::stats() {
+    std::lock_guard lock(mutex);
+    return {{"filters", holding.size()}, {"bytes", bytes.load()}, {"limit", limit}, {"builds", builds.load()},
+            {"build_ms", static_cast<double>(build_ns.load()) / 1e6}, {"dropped", dropped.load()}};
+}
+
 struct Range {
+    FilterSlot object_filter;  // over query->objects
     U first = 0, last = 0;
     Bytes sha;
     std::shared_ptr<Mapped const> file;  // held by its open segments too (OpenArchive)
@@ -755,8 +837,11 @@ struct PieceHistory::Impl {
             } else if (shard.absent.contains(k)) return std::nullopt;
         }
         std::optional<std::pair<std::size_t, Record>> found;
-        for (auto ri = below; ri-- > lowest;)
-            if (auto record = ranges[ri]->query->objects.find(key)) { found = std::pair{ri, *record}; break; }
+        for (auto ri = below; ri-- > lowest;) {
+            auto& r = *ranges[ri];
+            if (!r.object_filter.may_hold(r.query->objects, key)) continue;  // most keys: unchanged in this range
+            if (auto record = r.query->objects.find(key)) { found = std::pair{ri, *record}; break; }
+        }
         if (keyed && below == ranges.size() && (found || (lowest == 0 && remember_absent))) {
             std::lock_guard lock(shard.mutex);
             if (found) {
@@ -1965,6 +2050,9 @@ Json allocator_stats() {
     }
     return out;
 }
+std::exception_ptr run_loads(std::vector<std::function<void()>> const& tasks, std::size_t most) {
+    return LoadPool::shared().run(tasks, most);
+}
 void release_freed_memory() {
     if (mallctl) {
         // "arena.<i>.purge" with MALLCTL_ARENAS_ALL (4096, jemalloc.h) for i: every arena's
@@ -2006,7 +2094,7 @@ Json PieceHistory::cache_stats() const {
                               {"mean_bytes", m.dictionaries ? m.dictionary_bytes / m.dictionaries : 0},
                               {"slots", openings.size}, {"loading", openings.loading.load()},
                               {"memory_waits", openings.memory_waits.load()}, {"wait_ms", ms(openings.wait_ns)}}},
-            {"open_segments", open}, {"pressure", cache_pressure_stats()}, {"allocator", allocator_stats()}};
+            {"open_segments", open}, {"key_filters", KeyFilters::shared().stats()}, {"pressure", cache_pressure_stats()}, {"allocator", allocator_stats()}};
 }
 
 void PieceHistory::retire() const {
