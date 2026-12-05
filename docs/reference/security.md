@@ -76,8 +76,9 @@ stream.
   public listeners behind a proxy or rate limiter. `max_connections` (1,024) and
   `max_connections_per_ip` (64) bound open connections; a WebSocket subscriber that falls 4,096
   messages behind is disconnected. A session may follow 100,000 accounts, books and MPT
-  issuances, as with xrpld, and `max_subscriptions_total` (2,000,000, about 64 MB) bounds what
-  all public sessions follow together (past it, `tooBusy`). `[serve] admin` is an optional
+  issuances, as with xrpld, `max_subscriptions_total` (2,000,000, about 64 MB) bounds what all
+  public sessions follow together, and `max_subscriptions_per_ip` (a sixteenth of the total) what
+  one client address follows of it (past either, `tooBusy`). `[serve] admin` is an optional
   listener for this organisation: the same public methods, with no connection cap and no
   `tooBusy` on the local lanes. It shares those thread pools, so its requests can wait behind
   public work. Forwarded requests and `path_find` keep their limits. A WebSocket session holds

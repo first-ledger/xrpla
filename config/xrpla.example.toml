@@ -214,6 +214,14 @@
 # are not counted. 0: no limit.
 #max_subscriptions_total = 2000000
 
+# Of those, the most one client address holds, counted as max_connections_per_ip counts (an
+# IPv6 client by its /64), so that one client cannot take them all from the others: past it, a
+# subscribe from that address that adds more is answered tooBusy. Not set: a sixteenth of
+# max_subscriptions_total (125,000 at the default). 0: no limit. This machine's own addresses are
+# not held to it while loopback_trusted is true; behind a proxy on this machine (false) all its
+# clients share one address, so set it to 0 there and limit clients at the proxy.
+#max_subscriptions_per_ip = 125000
+
 # Whether clients on this machine's own addresses (127.0.0.1, ::1) are this machine's tools:
 # they may ask the server's internal methods (names starting with "_", which the stream parity
 # tool uses; anyone else is answered unknownCmd) and are not held to max_connections_per_ip.

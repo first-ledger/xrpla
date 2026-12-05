@@ -658,7 +658,17 @@ struct Server {
     // (`unlimited`) are not counted. Each session's own cap (WsSession::max_subscriptions, as
     // xrpld's) bounds one connection only, and max_connections of them held ~31 MB each before
     // book keys were hashed (security audit 0.5.0, F1). Network thread only, as `connections`.
+    // Of them, the ones each address group holds (address_group, as by_group counts connections),
+    // against max_subscriptions_per_ip: max_connections_per_ip sessions at their own cap are 6.4
+    // million, so one address could otherwise take the whole total and leave every other client
+    // tooBusy. Sessions not held to it (WsSession::group empty) are not in it.
     std::size_t subscriptions = 0;
+    std::unordered_map<std::string, std::size_t> subscriptions_by_group;
+    // A client address group's share of max_subscriptions_total (0: no limit): as set, else a
+    // sixteenth of the total, so that sixteen groups or more are needed to fill it.
+    std::size_t subscriptions_per_group() const {
+        return options.max_subscriptions_per_ip ? *options.max_subscriptions_per_ip : options.max_subscriptions_total / 16;
+    }
     net::io_context io;
     // Requests run on lanes, each with its own threads and its own limit: a slow kind can make
     // only its own lane busy. Quick requests (quick() above) have half as many threads as heavy
@@ -858,6 +868,11 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     std::vector<::xrpl::MPTID> mpts;
     std::vector<BookKey> books;
     std::size_t counted = 0;  // of them, in server.subscriptions (none for an admin session)
+    // The address group whose share of the subscriptions the session's count against
+    // (Server::subscriptions_by_group), empty where none is: an admin session, and as with
+    // max_connections_per_ip one from this machine's own addresses while they are trusted
+    // (loopback_trusted; a local proxy's clients all arrive from there).
+    std::string group;
     // As xrpld 3.5.0: accounts, books (a book with `both` counts twice) and MPT issuances
     // together, at most kMaxSubscriptionsPerConnection (InfoSub.h; xrpld's
     // [max_subscriptions_per_connection] may change it), and at most kMaxSubscribeBookSnapshots
@@ -876,10 +891,19 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     std::deque<std::shared_ptr<Rendered>> backlog;
     bool joined = false, holding = false;
     WsSession(Server& s, beast::tcp_stream stream, std::string address, std::shared_ptr<net::ssl::context>, bool open)
-        : server(s), ws(std::in_place_type<Plain>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) { server.ws_sessions.insert(this); }
+        : server(s), ws(std::in_place_type<Plain>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) {
+        server.ws_sessions.insert(this); group = share_group();
+    }
     WsSession(Server& s, beast::ssl_stream<beast::tcp_stream> stream, std::string address, std::shared_ptr<net::ssl::context> context, bool open)
         : server(s), tls(std::move(context)), ws(std::in_place_type<Secure>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) {
-        server.ws_sessions.insert(this);
+        server.ws_sessions.insert(this); group = share_group();
+    }
+    std::string share_group() const {
+        if (unlimited) return {};
+        beast::error_code ec;
+        auto address = net::ip::make_address(client, ec);
+        if (!ec && plain(address).is_loopback() && server.options.loopback_trusted) return {};
+        return address_group(client);
     }
     ~WsSession();
     template<class F> void with(F&& f) { std::visit([&](auto& s) { f(s); }, ws); }
@@ -1031,11 +1055,17 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             if (m != by_mpt.end() && *m == i) { send(version.transactions[i], true); ++m; }
         }
     }
-    // Brings server.subscriptions to what this public session now holds.
-    void recount() {
+    // Brings server.subscriptions, and its address group's, to what this public session now
+    // holds (`now`; none when it ends).
+    void recount() { recount(accounts.size() + books.size() + mpts.size()); }
+    void recount(std::size_t now) {
         if (unlimited) return;
-        auto now = accounts.size() + books.size() + mpts.size();
         server.subscriptions = server.subscriptions - counted + now;
+        if (!group.empty()) {
+            auto it = server.subscriptions_by_group.try_emplace(group, 0).first;
+            it->second = it->second - counted + now;
+            if (!it->second) server.subscriptions_by_group.erase(it);
+        }
         counted = now;
     }
     bool wants_transactions() const { return transactions_stream || !accounts.empty() || !books.empty() || !mpts.empty(); }
@@ -1100,11 +1130,20 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
         // `counted`): past max_subscriptions_total the request is refused as the connection's
         // cap refuses it, the parts before left applied, but answered tooBusy: it is the
         // server's load, not the request, and a client may try again later (xrpld has no such
-        // limit; tooBusy is what it answers when it has no room for a request).
+        // limit; tooBusy is what it answers when it has no room for a request). Before the total,
+        // the client's own share, the ones its address group holds (Server::subscriptions_by_group,
+        // against subscriptions_per_group()), answered tooBusy too, but naming the address: it is
+        // this client's sessions that hold them.
         auto over = [this](std::size_t more) {
             auto now = accounts.size() + books.size() + mpts.size();
             if (more > max_subscriptions || now > max_subscriptions - more) throw Failure{error(::xrpl::RpcInvalidParams, "Too many subscriptions for this connection.")};
-            if (unlimited || !server.options.max_subscriptions_total) return;
+            if (unlimited) return;
+            if (auto share = server.subscriptions_per_group(); share && !group.empty()) {
+                auto it = server.subscriptions_by_group.find(group);
+                auto held = (it != server.subscriptions_by_group.end() ? it->second : 0) - counted + now;
+                if (held + more > share) throw Failure{error(::xrpl::RpcTooBusy, "Too many subscriptions from this address.")};
+            }
+            if (!server.options.max_subscriptions_total) return;
             auto total = server.subscriptions - counted + now;
             if (total + more > server.options.max_subscriptions_total) throw Failure{error(::xrpl::RpcTooBusy, "Too many subscriptions on this server.")};
         };
@@ -1723,7 +1762,7 @@ void PathProxy::fail() {
 WsSession::~WsSession() {
     for (auto const& [text, stream] : outgoing) forget(*text, stream);
     server.ws_sessions.erase(this);
-    server.subscriptions -= counted;
+    recount(0);
     // Admitted by the HTTP session that upgraded, which does not release a transferred connection.
     // An admin connection was never admitted.
     if (!unlimited) server.release(client);

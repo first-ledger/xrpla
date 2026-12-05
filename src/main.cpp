@@ -59,7 +59,7 @@ constexpr char help[] = "xrpla " XRPLA_VERSION R"( — authenticated and verifie
               [--admin HOST:PORT]  (same API; no connection cap, no local tooBusy; shares those threads; 256 MB and 1024 ledgers per WebSocket; forwarded and path_find stay limited; bind it to loopback or a private address)
               [--https IP:PORT] [--wss IP:PORT] [--tls-cert CHAIN.pem --tls-key KEY.pem]  (reloaded when renewed)
               [--forward RPC_URL] [--forward-ws WS_URL] [--threads 4] [--config FILE]
-              [--cache-mb N (default: memory / 4, 3072-65536)] [--tail SPOOL|FOLLOWER_DIR --tail-key FILE] [--network-id mainnet] [--max-connections 1024] [--max-connections-per-ip 64] [--max-subscriptions-total 2000000]
+              [--cache-mb N (default: memory / 4, 3072-65536)] [--tail SPOOL|FOLLOWER_DIR --tail-key FILE] [--network-id mainnet] [--max-connections 1024] [--max-connections-per-ip 64] [--max-subscriptions-total 2000000] [--max-subscriptions-per-ip N (default: total / 16)]
               [--no-loopback-trust]  (as [serve] loopback_trusted = false)
   xrpla rpc --dir ./data --request FILE|- [--forward RPC_URL] [--tail SPOOL|FOLLOWER_DIR --tail-key FILE] [--network-id mainnet]
   xrpla index-pieces --dir PIECE_CACHE [--jobs N] [--indexes all|none|mpt_holders,nfts_by_issuer]
@@ -195,7 +195,7 @@ int run(int argc, char** argv) {
                                                  "--peer-no-relay", "--peer-relay-validations", "--peer-relay-proposals", "--peer-no-squelch",
                                                  "--peer-squelch-sources", "--peer-ip-limit"}) allowed.insert(name);
     if (command == "keygen") allowed.insert("--out");
-    if (command == "serve") for (auto name : {"--http", "--ws", "--admin", "--https", "--wss", "--tls-cert", "--tls-key", "--forward", "--forward-ws", "--threads", "--cache-mb", "--warm-segments", "--tail", "--tail-key", "--network-id", "--max-connections", "--max-connections-per-ip", "--max-subscriptions-total", "--no-loopback-trust"}) allowed.insert(name);
+    if (command == "serve") for (auto name : {"--http", "--ws", "--admin", "--https", "--wss", "--tls-cert", "--tls-key", "--forward", "--forward-ws", "--threads", "--cache-mb", "--warm-segments", "--tail", "--tail-key", "--network-id", "--max-connections", "--max-connections-per-ip", "--max-subscriptions-total", "--max-subscriptions-per-ip", "--no-loopback-trust"}) allowed.insert(name);
     if (command == "rpc") for (auto name : {"--request", "--forward", "--tail", "--tail-key", "--network-id"}) allowed.insert(name);
     if (command == "prune") allowed.insert("--state-first");
     if (command == "compact") allowed.insert("--native");
@@ -442,6 +442,8 @@ int run(int argc, char** argv) {
                 server.max_connections_per_ip = static_cast<unsigned>(number_value("--max-connections-per-ip", args.at("--max-connections-per-ip"), 0, 1u << 20));
             if (args.contains("--max-subscriptions-total"))  // 0: no limit
                 server.max_subscriptions_total = static_cast<std::size_t>(number_value("--max-subscriptions-total", args.at("--max-subscriptions-total"), 0, 1ull << 32));
+            if (args.contains("--max-subscriptions-per-ip"))  // 0: no limit; not given, a sixteenth of the total
+                server.max_subscriptions_per_ip = static_cast<std::size_t>(number_value("--max-subscriptions-per-ip", args.at("--max-subscriptions-per-ip"), 0, 1ull << 32));
             if (args.contains("--network-id")) server.network_id = xrpla::core::parse_network(args.at("--network-id"));
             if (args.contains("--no-loopback-trust")) server.loopback_trusted = false;
             if (args.contains("--tail")) { server.tail = args.at("--tail"); if (!args.contains("--tail-key")) throw xrpla::Error("--tail needs --tail-key"); server.tail_key = args.at("--tail-key"); }

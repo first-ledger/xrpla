@@ -77,6 +77,7 @@ Settings: [config/xrpla.example.toml](../../config/xrpla.example.toml).
 | `--max-connections N` | 1024 | open HTTP and WebSocket connections |
 | `--max-connections-per-ip N` | 64 | per client address (0: no limit) |
 | `--max-subscriptions-total N` | 2000000 | WebSocket subscriptions (accounts, books, MPT issuances) all public sessions hold together, about 32 bytes each; past it a subscribe adding more answers `tooBusy` (0: no limit). Each session may hold 100,000 |
+| `--max-subscriptions-per-ip N` | total / 16 | of those, per client address (an IPv6 client's /64; trusted loopback is not limited); past it that address's subscribe adding more answers `tooBusy` (0: no limit) |
 | `--no-loopback-trust` | | as `[serve] loopback_trusted = false` |
 | `--warm-segments N` | 0 | open the N newest segments in the background at start |
 | `--network-id ID` | mainnet | the network reported in answers |

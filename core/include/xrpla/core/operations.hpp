@@ -234,6 +234,13 @@ struct ServeOptions {
     // clients following a few hundred each) about 64 MB, plus one session's list (3.2 MB at most)
     // copied while a subscribe merges into it. The admin listener's sessions are not counted.
     std::size_t max_subscriptions_total = 2'000'000;
+    // Of them, the most one client address holds (an IPv6 client by its /64, as
+    // max_connections_per_ip counts it), past which its subscribe adding more is answered
+    // tooBusy (0: no limit). Not set: a sixteenth of max_subscriptions_total (125,000 by
+    // default), so one address, at max_connections_per_ip sessions of 100,000 each, cannot take
+    // the total from every other client. This machine's own addresses are not held to it while
+    // trusted (loopback_trusted), as with max_connections_per_ip.
+    std::optional<std::size_t> max_subscriptions_per_ip;
     // Whether clients on this machine's own addresses (loopback) are its own tools: they may ask
     // the server's internal methods (those starting with `_`; others are answered unknownCmd)
     // and pass max_connections_per_ip. Behind a reverse proxy on this machine every client
