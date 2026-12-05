@@ -210,6 +210,30 @@ void Store::initialize(Header const& header, Range range, std::function<void(std
     if (populated && !checkpoint_files().is_null()) return;
     rocksdb::WriteBatch batch;
     batch.Put(cf("default"), "identity", identity.dump());
+    // Audit F4: objects and their index rows are written in batches as the snapshot streams in,
+    // and the callers check the state root only at its end (StateReplay::finish_snapshot inside
+    // `objects`, or the verifier before). A snapshot refused there left its rows behind, under
+    // an identity a retry with the same baseline accepts, and the retry's good objects were
+    // written over them: a fabricated key kept, answered as validated by serve, copied into a
+    // Clio plan, adopted by a build. A store holding no ledgers yet holds nothing but the
+    // baseline, so it is emptied before the baseline is written (again): every column but
+    // "default", and the markers that say the baseline is complete, in one batch so that a crash
+    // (a bulk store flushes every column at once) never keeps the markers without the clearing.
+    // Staging the snapshot elsewhere and moving it in after the check would write it twice.
+    if (!populated) {
+        for (auto const& key : {"baseline_header", "baseline_exact", "book_dirs_indexed", "checkpoint_files_v3"}) batch.Delete(cf("default"), key);
+        for (auto const& [name, handle] : columns_) {
+            if (name == "default") continue;
+            std::unique_ptr<rocksdb::Iterator> it(db_->NewIterator(rocksdb::ReadOptions{}, handle));
+            it->SeekToFirst();
+            if (!it->Valid()) { check(it->status()); continue; }
+            auto first = it->key().ToString();
+            it->SeekToLast(); check(it->status());
+            auto last = it->key().ToString();
+            batch.DeleteRange(handle, first, last);
+            batch.Delete(handle, last);
+        }
+    }
     write(batch); batch.Clear();
     std::size_t pending = 0;
     objects([&](ObjectRecord const& item) {
@@ -227,7 +251,10 @@ void Store::initialize(Header const& header, Range range, std::function<void(std
     // The order book index holds every directory from the baseline on: book_offers may use it.
     // "2": built by a version that keeps it as the ledgers left it when a build resumes ("1",
     // from before, is not used; see Store::Store).
-    if (!populated) batch.Put(cf("default"), "book_dirs_indexed", "2");
+    // "baseline_exact": the objects column was emptied before this baseline went in, so it holds
+    // the baseline and what ledgers appended since, nothing a refused snapshot left (a store
+    // initialized by a version before the F4 fix lacks it; restore --to clio then re-verifies).
+    if (!populated) { batch.Put(cf("default"), "book_dirs_indexed", "2"); batch.Put(cf("default"), "baseline_exact", "1"); }
     batch.Put(cf("default"), "baseline_header", header.raw);
     write(batch);
 }
@@ -282,6 +309,7 @@ bool Store::append(VerifiedLedger const& ledger) {
     return true;
 }
 bool Store::initialized() const { return !get("default", "identity").empty() && !get("default", "baseline_header").empty(); }
+bool Store::baseline_exact() const { return initialized() && get("default", "baseline_exact") == "1"; }
 Json Store::checkpoint_files() const {
     auto value = get("default", "checkpoint_files_v3");
     return value.empty() ? Json(nullptr) : Json::parse(value);

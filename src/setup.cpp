@@ -143,6 +143,8 @@ core::ServeOptions serve_options(toml::table const& config, fs::path const& dir,
     serve.forward_ws = text(config, "serve.forward_ws");
     if (auto most = bounded(config, "serve.max_connections", 1, 1 << 20)) serve.max_connections = static_cast<unsigned>(*most);
     if (auto most = bounded(config, "serve.max_connections_per_ip", 0, 1 << 20)) serve.max_connections_per_ip = static_cast<unsigned>(*most);  // 0: no limit
+    if (auto most = bounded(config, "serve.max_subscriptions_total", 0, std::int64_t{1} << 32)) serve.max_subscriptions_total = static_cast<std::size_t>(*most);
+    if (auto most = bounded(config, "serve.max_subscriptions_per_ip", 0, std::int64_t{1} << 32)) serve.max_subscriptions_per_ip = static_cast<std::size_t>(*most);  // 0: no limit
     if (auto warm = bounded(config, "serve.warm_segments", 0, UINT32_MAX)) serve.warm_segments = static_cast<unsigned>(*warm);
     serve.loopback_trusted = flag_setting(config, "serve.loopback_trusted", serve.loopback_trusted);
     if (auto cache = bounded(config, "storage.cache_mb", 0, std::int64_t{1} << 30)) serve.cache_mb = static_cast<std::size_t>(*cache);  // 0: the default
@@ -524,6 +526,8 @@ int run_mirrored(toml::table const& config, std::string const& profile) {
                                       {"--warm-segments", serve.warm_segments}}) {
         interim_args.push_back(flag); interim_args.push_back(std::to_string(value));
     }
+    interim_args.push_back("--max-subscriptions-total"); interim_args.push_back(std::to_string(serve.max_subscriptions_total));
+    if (serve.max_subscriptions_per_ip) { interim_args.push_back("--max-subscriptions-per-ip"); interim_args.push_back(std::to_string(*serve.max_subscriptions_per_ip)); }
     if (serve.cache_mb) { interim_args.push_back("--cache-mb"); interim_args.push_back(std::to_string(serve.cache_mb)); }
     if (!serve.loopback_trusted) interim_args.push_back("--no-loopback-trust");
     auto interim = std::make_unique<Supervised>(interim_args, "interim_server");

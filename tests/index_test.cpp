@@ -1,6 +1,7 @@
 #include "core_fixture.hpp"
 #include "../core/src/store.hpp"
 #include "../core/src/piece_history.hpp"
+#include "../core/src/replay.hpp"
 #include <xrpla/core/operations.hpp>
 #include <xrpl/protocol/nft.h>
 #include <xrpl/protocol/Book.h>
@@ -570,6 +571,75 @@ TEST(Indexes, ClioDoesNotVersionSuccessorsForModifiedObjects) {
             if (row.value("table", "") == "objects" && row.at("values").at("sequence") == 102) ++object_changes;
         }
         EXPECT_EQ(baseline, 2); EXPECT_EQ(changes, 0); EXPECT_EQ(object_changes, 1);
+    }
+    fs::remove_all(directory);
+}
+// Audit F4: a restore whose snapshot fails its root check (StateReplay::finish_snapshot, at the
+// end of the stream) has written its objects and index rows by then, a batch every 10,000. A
+// retry with the same baseline and a good snapshot must leave none of them: not as an object,
+// an NFT, an issuer's token, an MPT holder or a price level, at the baseline or after it.
+TEST(Indexes, ASnapshotRefusedAtItsRootLeavesNothingForTheRetry) {
+    auto directory = fs::temp_directory_path() / ("xrpla-refused-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(directory);
+    auto root = [](r::AccountID owner, std::uint64_t drops) {
+        r::SLE value(r::keylet::account(owner)); value.setAccountID(r::sfAccount, owner); value.setFieldAmount(r::sfBalance, r::STAmount(r::XRPAmount{static_cast<std::int64_t>(drops)})); return value;
+    };
+    r::AccountID honest{1}, forged{9}; r::MPTID issuance{5};
+    std::vector<ObjectRecord> good{record(root(honest, 10000000))};
+    // The fabricated rows: a rich account, an NFT page, an MPToken, a price level, and enough
+    // filler accounts that batches are committed before the root check refuses the snapshot.
+    r::uint256 nft_id{77}; std::copy(forged.begin(), forged.end(), nft_id.begin() + 4);  // issued by `forged`
+    r::SLE mpt(r::keylet::mptoken(issuance, forged)); mpt.setAccountID(r::sfAccount, forged); mpt.setFieldH192(r::sfMPTokenIssuanceID, issuance);
+    r::Book usd{r::xrpIssue(), r::Issue{r::Currency{1}, r::AccountID{7}}, std::nullopt};
+    r::SLE level(r::keylet::quality(r::keylet::book(usd), 100));
+    level.setFieldU64(r::sfExchangeRate, 100); level.setFieldH256(r::sfRootIndex, level.key());
+    level.setFieldV256(r::sfIndexes, r::STVector256{std::vector<r::uint256>{r::uint256{1}}});
+    std::vector<ObjectRecord> fabricated{record(root(forged, 1000000000000)), record(page(forged, {token(nft_id, "forged")})), record(mpt), record(level)};
+    for (std::uint32_t i = 0; i < 12000; ++i) fabricated.push_back(record(root(r::AccountID{1000 + i}, 1)));
+    // The baseline (ledger 100) is the good state's.
+    fixture::Family family;
+    r::SHAMap state{r::SHAMapType::STATE, family}; state.setUnbacked();
+    for (auto const& item : good) state.addItem(r::SHAMapNodeType::TnAccountState, r::makeShamapitem(r::uint256::fromVoid(item.key.data()), {item.object.data(), item.object.size()}));
+    r::LedgerHeader head{}; head.seq = 100; head.drops = r::XRPAmount{1000000000};
+    head.closeTime = r::NetClock::time_point{r::NetClock::duration{1000}}; head.accountHash = state.getHash().asUInt256();
+    auto const header = decode_header(fixture::serialized(head));
+    // As restore_store feeds it: each object to the store as it streams, the root checked last.
+    auto snapshot = [&](std::vector<ObjectRecord> objects) {
+        std::sort(objects.begin(), objects.end(), [](auto const& a, auto const& b) { return a.key < b.key; });
+        return [&header, objects](auto const& visit) {
+            StateReplay replay([](std::uint8_t, Bytes const&, Bytes const&) {});
+            for (auto const& item : objects) visit(item);
+            replay.add_snapshot_objects(std::vector<ObjectRecord>(objects));
+            replay.finish_snapshot(header.raw, header.sequence, header.account_hash);
+        };
+    };
+    auto all = good; all.insert(all.end(), fabricated.begin(), fabricated.end());
+    {
+        Store store(directory / "store", true, true);
+        EXPECT_THROW(store.initialize(header, {101, 200}, snapshot(all)), Error);
+        EXPECT_FALSE(store.initialized());
+        store.flush();
+    }
+    {
+        Store store(directory / "store", true, true);
+        store.initialize(header, {101, 200}, snapshot(good));
+        EXPECT_TRUE(store.initialized());
+        EXPECT_TRUE(store.baseline_exact());
+        auto const issuer = r::nft::getIssuer(nft_id);
+        for (std::uint32_t seq : {100u, 150u}) {
+            SCOPED_TRACE(seq);
+            EXPECT_FALSE(store.object(good[0].key, seq).empty());
+            for (auto const& item : fabricated) if (!store.object(item.key, seq).empty()) { ADD_FAILURE() << "fabricated object " << to_hex(item.key); break; }
+            EXPECT_TRUE(store.nft(fixture::raw(nft_id), seq).is_null());
+            auto base = r::getBookBase(usd);
+            auto levels = store.book_directories(seq, fixture::raw(base), fixture::raw(r::getQualityNext(base)), 100);
+            EXPECT_TRUE(!levels || levels->empty());
+        }
+        EXPECT_TRUE(store.nfts_by_issuer(Bytes(reinterpret_cast<char const*>(issuer.data()), issuer.size()), std::nullopt, {}, 100).value_or(std::vector<Bytes>{}).empty());
+        EXPECT_TRUE(store.mpt_holders(Bytes(reinterpret_cast<char const*>(issuance.data()), issuance.size()), {}, 100).value_or(std::vector<Bytes>{}).empty());
+        // Every object the store serves at the baseline: the good one alone (a Clio plan copies these).
+        auto page = store.object_page(100, "", 1000);
+        EXPECT_EQ(page.at("state").size(), 1u) << page.dump().substr(0, 400);
     }
     fs::remove_all(directory);
 }

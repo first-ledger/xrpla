@@ -650,6 +650,33 @@ TEST(PeerRelay, DropsForgedAndStaleValidations) {
     EXPECT_EQ(counts.at("relayed"), 0u);
 }
 
+// Old validations, validly signed, are charged as useless data before their signature is
+// checked (audit F2; xrpld's kFeeUselessData): a peer sending them without end is dropped, at
+// 150 a message past 25,000 * 32 about 5,400 of them, and a current one from another peer still
+// goes on.
+TEST(PeerRelay, ChargesStaleValidationsUntilTheSenderIsDropped) {
+    Relaying node(3);
+    auto v = validator(), t = validator();
+    node.trust(t);
+    std::vector<protocol::TMValidation> stale;
+    for (std::uint32_t i = 0; i < 6000; ++i) stale.push_back(validation(v, 1000 + i, 600));
+    for (auto& message : stale) {
+        try { node.clients[0]->send(protocol::mtVALIDATION, message); } catch (std::exception const&) { break; }
+    }
+    for (int i = 0; i < 200 && node.served.server->status().at("peers_dropped").get<std::uint64_t>() < 1; ++i) std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(node.served.server->status().at("peers_dropped"), 1u);
+    auto counts = node.relay->status().at("validations");
+    EXPECT_GE(counts.at("stale").get<std::uint64_t>(), 5000u);
+    EXPECT_EQ(counts.at("invalid"), 0u);
+    EXPECT_EQ(counts.at("relayed"), 0u);
+    auto current = validation(t, 9000);
+    node.clients[1]->send(protocol::mtVALIDATION, current);
+    auto got = await(*node.clients[2], protocol::mtVALIDATION, 5s);
+    ASSERT_TRUE(got);
+    EXPECT_EQ(got->payload, current.SerializeAsString());
+    EXPECT_EQ(node.relay->status().at("validations").at("relayed"), 1u);
+}
+
 TEST(PeerRelay, RelaysTrustedProposalsAsXrpldDoesByDefault) {
     Relaying node(2);
     auto trusted = validator(), unlisted = validator();
@@ -1033,6 +1060,157 @@ TEST(PeerLedgersFetch, AnnouncedLedgersNeedTwoPeersAgreeing) {
     b.announce(500, hash); settle();
     EXPECT_EQ(peers.announced(500), hash);
     EXPECT_FALSE(peers.announced(501));
+}
+
+// Audit F3: two peers announcing a new made-up hash for each of the next 16 ledgers every round
+// used to start a thread per hash, none of which could be stopped, and their requests held
+// the slots a quorum-validated fetch needed (it then failed after minutes). Speculative fetches
+// are now one per ledger and a few at once, replaced and cleared ones end at once, and a fetch
+// a quorum stands behind keeps its share of the peers.
+TEST(PeerAheadSpeculation, MadeUpAnnouncementsAreBoundedAndDoNotDelayTheQuorum) {
+    Served served;
+    Answering liar1(serving_nothing()), liar2(serving_nothing()), honest1(served.server), honest2(served.server);
+    PeerLedgers::Options options;
+    options.peers = {liar1.endpoint(), liar2.endpoint(), honest1.endpoint(), honest2.endpoint()};
+    options.connections = 4;
+    PeerLedgers peers(options, {}, {});
+    for (auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10); peers.sessions().size() < 4 && std::chrono::steady_clock::now() < until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(peers.sessions().size(), 4u);
+    // As the audit's run: the honest peers have answered before (so they are preferred, as on
+    // the network), the liars never have.
+    ASSERT_EQ(peers.header(from_hex(served.header(39).hash), served.header(39).sequence).raw, served.header(39).raw);
+    auto tip = served.header(39).sequence;
+    auto made_up = [](unsigned round, std::uint32_t seq) {
+        Bytes hash(32, '\x02');
+        hash[1] = static_cast<char>(round); hash[2] = static_cast<char>(seq & 0xff); hash[3] = static_cast<char>(seq >> 8);
+        return to_hex(hash);
+    };
+    PeerAhead ahead;
+    std::map<std::uint32_t, unsigned> accepted;
+    std::size_t most = 0;
+    for (unsigned round = 0; round < 8; ++round) {
+        for (auto seq = tip + 1; seq <= tip + 16; ++seq) {
+            Bytes hash = from_hex(made_up(round, seq));
+            liar1.announce(seq, hash); liar2.announce(seq, hash);
+            if (ahead.start(peers, seq, made_up(round, seq), PeerAhead::Source::announced)) ++accepted[seq];
+        }
+        auto running = ahead.running();
+        most = std::max(most, running.all);
+        EXPECT_EQ(running.all, running.announced);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_LE(most, PeerAhead::announced_workers) << "128 threads before the fix";
+    for (auto const& [seq, count] : accepted) EXPECT_LE(count, PeerAhead::announced_hashes) << seq;
+    // The quorum's ledger, fetched beside what is still speculating: at once.
+    auto expected = served.header(38);
+    auto started = std::chrono::steady_clock::now();
+    ahead.settle(peers, expected.sequence, expected.hash);
+    auto fetch = ahead.get(expected.sequence, expected.hash);
+    ASSERT_TRUE(fetch);
+    ASSERT_EQ(fetch->wait_for(std::chrono::seconds(5)), std::future_status::ready) << "155 s, then failing, before the fix";
+    EXPECT_EQ(fetch->get().header.raw, expected.raw);
+    EXPECT_EQ(fetch->get().transactions.size(), served.chain.ledgers[38].transactions.size());
+    EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), 3.0);
+    // Cleared (a failed batch): every speculative thread ends within moments, its slots given back.
+    ahead.clear();
+    auto cleared = std::chrono::steady_clock::now();
+    while (ahead.running().all && std::chrono::steady_clock::now() - cleared < std::chrono::seconds(2))
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(ahead.running().all, 0u) << "they survived clear() before the fix";
+    // Cleared, a ledger may be speculated on again.
+    EXPECT_TRUE(ahead.start(peers, tip + 1, made_up(99, tip + 1), PeerAhead::Source::announced));
+}
+
+// The hash trusted validators' first validations name has an allowance of its own: peers
+// rotating made-up announcements until theirs is spent (on every ledger in reach, this one too)
+// neither keep it from being fetched at once nor cancel it, and every source stays bounded.
+TEST(PeerAheadSpeculation, TrustedValidationsAreFetchedAheadWhateverPeersAnnounce) {
+    Served served;
+    Answering liar1(serving_nothing()), liar2(serving_nothing()), honest1(served.server), honest2(served.server);
+    PeerLedgers::Options options;
+    options.peers = {liar1.endpoint(), liar2.endpoint(), honest1.endpoint(), honest2.endpoint()};
+    options.connections = 4;
+    PeerLedgers peers(options, {}, {});
+    for (auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10); peers.sessions().size() < 4 && std::chrono::steady_clock::now() < until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(peers.sessions().size(), 4u);
+    ASSERT_EQ(peers.header(from_hex(served.header(39).hash), served.header(39).sequence).raw, served.header(39).raw);
+    auto expected = served.header(38);
+    auto made_up = [](unsigned round, std::uint32_t seq) {
+        Bytes hash(32, '\x03');
+        hash[1] = static_cast<char>(round); hash[2] = static_cast<char>(seq & 0xff); hash[3] = static_cast<char>(seq >> 8);
+        return to_hex(hash);
+    };
+    PeerAhead ahead;
+    auto most = [&](PeerAhead::Running& peak) {
+        auto now = ahead.running();
+        peak.all = std::max(peak.all, now.all); peak.announced = std::max(peak.announced, now.announced); peak.validated = std::max(peak.validated, now.validated);
+    };
+    PeerAhead::Running peak;
+    // The announcement budget spent: every hash for the ledger, and every thread.
+    for (unsigned round = 0; round < 8; ++round) {
+        for (auto seq = expected.sequence; seq < expected.sequence + 16; ++seq) ahead.start(peers, seq, made_up(round, seq), PeerAhead::Source::announced);
+        most(peak);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_FALSE(ahead.start(peers, expected.sequence, made_up(50, expected.sequence), PeerAhead::Source::announced)) << "the announcement budget is spent";
+    // A trusted validation's hash: started at once, beside the announcements' threads.
+    auto started = std::chrono::steady_clock::now();
+    ASSERT_TRUE(ahead.start(peers, expected.sequence, expected.hash, PeerAhead::Source::validated));
+    most(peak);
+    // Announcements cannot replace it, however many more come.
+    for (unsigned round = 60; round < 64; ++round) EXPECT_FALSE(ahead.start(peers, expected.sequence, made_up(round, expected.sequence), PeerAhead::Source::announced));
+    auto fetch = ahead.get(expected.sequence, expected.hash);
+    ASSERT_TRUE(fetch);
+    ASSERT_EQ(fetch->wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(fetch->get().header.raw, expected.raw);
+    EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), 3.0);
+    // Its own budget is bounded too (a validator on the list naming hash after hash).
+    std::size_t taken = 0;
+    for (unsigned round = 0; round < 4; ++round) {
+        for (auto seq = expected.sequence + 1; seq < expected.sequence + 16; ++seq)
+            if (ahead.start(peers, seq, made_up(100 + round, seq), PeerAhead::Source::validated)) ++taken;
+        most(peak);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_LE(taken, 15u * PeerAhead::validated_hashes);
+    EXPECT_LE(peak.announced, PeerAhead::announced_workers);
+    EXPECT_LE(peak.validated, PeerAhead::validated_workers);
+    EXPECT_LE(peak.all, PeerAhead::announced_workers + PeerAhead::validated_workers);
+    ahead.clear();
+    auto cleared = std::chrono::steady_clock::now();
+    while (ahead.running().all && std::chrono::steady_clock::now() - cleared < std::chrono::seconds(2))
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(ahead.running().all, 0u);
+}
+
+// What honest peers announce is still fetched ahead of the quorum, once: the quorum's settle
+// takes that fetch (no longer speculative, so no later announcement can cancel it).
+TEST(PeerAheadSpeculation, AStableAnnouncementIsFetchedAheadAndKept) {
+    Served served;
+    Answering a(served.server), b(served.server);
+    PeerLedgers::Options options;
+    options.peers = {a.endpoint(), b.endpoint()};
+    options.connections = 2;
+    PeerLedgers peers(options, {}, {});
+    ASSERT_TRUE(both_open(peers));
+    auto expected = served.header(38);
+    PeerAhead ahead;
+    for (int round = 0; round < 10; ++round) EXPECT_TRUE(ahead.start(peers, expected.sequence, expected.hash, PeerAhead::Source::announced));
+    EXPECT_LE(ahead.running().all, 1u);
+    auto early = ahead.get(expected.sequence, expected.hash);
+    ASSERT_TRUE(early);
+    ASSERT_EQ(early->wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(early->get().header.raw, expected.raw);
+    auto requests = peers.status().at("requests").get<std::uint64_t>();
+    ahead.settle(peers, expected.sequence, expected.hash);
+    EXPECT_FALSE(ahead.start(peers, expected.sequence, to_hex(Bytes(32, '\x05')), PeerAhead::Source::announced));  // the quorum's now
+    EXPECT_FALSE(ahead.start(peers, expected.sequence, to_hex(Bytes(32, '\x05')), PeerAhead::Source::validated));
+    auto kept = ahead.get(expected.sequence, expected.hash);
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(kept->get().header.raw, expected.raw);
+    EXPECT_EQ(peers.status().at("requests").get<std::uint64_t>(), requests) << "fetched once";
 }
 
 TEST(PeerRelay, BootstrapHubsGiveWayToPeersTheNetworkNames) {

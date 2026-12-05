@@ -85,10 +85,11 @@ loses no share of the network's consensus traffic (`relay = false` turns it off)
 
 - **Validations**: well formed, signed by the key they name (checked once, by libxrpl), and
   current: signed from just under 3 minutes ago to just under 5 minutes ahead (xrpld's window
-  is 3 and 5). Relayed per `relay_validations`: all (xrpld's default), trusted only, or
+  is 3 and 5), asked before the signature and charged as useless data, as xrpld does. Relayed per `relay_validations`: all (xrpld's default), trusted only, or
   unlisted validators' dropped unread. Only trusted ones count toward this node's quorum.
 - **Proposals**: well formed (a secp256k1 key, a 64–72 byte signature, 32-byte hashes), a
-  close time within 3 minutes, and signed (the signing hash over sequence, close time,
+  close time within 3 minutes (one outside it is dropped, not charged: xrpld does not ask
+  it), and signed (the signing hash over sequence, close time,
   previous ledger and position). Relayed per `relay_proposals`: trusted only (xrpld's
   default), all, or unlisted validators' dropped. This node takes no part in consensus, so a
   proposal it will not relay is not checked.

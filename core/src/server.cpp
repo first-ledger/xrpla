@@ -8,6 +8,7 @@
 #include <xrpl/protocol/Book.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/UintTypes.h>
+#include <xrpl/protocol/digest.h>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
@@ -105,9 +106,19 @@ Json asset_json(::xrpl::Asset const& asset) {
     if (!::xrpl::isXRP(issue.currency)) out["issuer"] = ::xrpl::toBase58(issue.account);
     return out;
 }
-std::string book_key_of(::xrpl::Book const& book) {
-    return rpc::book_key(asset_json(book.in), asset_json(book.out), book.domain ? ::xrpl::to_string(*book.domain) : std::string());
+// A books stream key (rpc::book_key, up to ~216 characters with a domain) as sessions and the
+// rendered ledgers hold it: its SHA-512Half, 32 bytes. As std::string in a std::set, a session
+// at the 100,000-subscription cap held ~31 MB (security audit 0.5.0, F1); hashed, both sides
+// compare the same digests, and 256 bits leave no collision to find.
+using BookKey = ::xrpl::uint256;
+BookKey book_digest(std::string const& key) { return ::xrpl::sha512Half(::xrpl::makeSlice(key)); }
+BookKey book_key_of(::xrpl::Book const& book) {
+    return book_digest(rpc::book_key(asset_json(book.in), asset_json(book.out), book.domain ? ::xrpl::to_string(*book.domain) : std::string()));
 }
+// The digest is already uniform: its first bytes are its hash.
+struct BookKeyHash {
+    std::size_t operator()(BookKey const& key) const { std::size_t h; std::memcpy(&h, key.data(), sizeof h); return h; }
+};
 // The first 256 bytes of a request (kMaxEchoedRequestSize), cut back to the start of a UTF-8
 // character the cut would split, as xrpld 3.5.0's buffersToStringPrefix echoes a WebSocket
 // message it cannot parse (3.4.1 echoed it whole).
@@ -642,6 +653,22 @@ struct Server {
     std::unordered_map<std::string const*, unsigned> ws_streamed;
     static constexpr std::size_t max_ws_queued = 2ULL << 30;
     void shed();
+    // Subscription entries (accounts, books, a `both` book two, MPT issuances) the public
+    // WebSocket sessions hold together, against options.max_subscriptions_total; admin sessions
+    // (`unlimited`) are not counted. Each session's own cap (WsSession::max_subscriptions, as
+    // xrpld's) bounds one connection only, and max_connections of them held ~31 MB each before
+    // book keys were hashed (security audit 0.5.0, F1). Network thread only, as `connections`.
+    // Of them, the ones each address group holds (address_group, as by_group counts connections),
+    // against max_subscriptions_per_ip: max_connections_per_ip sessions at their own cap are 6.4
+    // million, so one address could otherwise take the whole total and leave every other client
+    // tooBusy. Sessions not held to it (WsSession::group empty) are not in it.
+    std::size_t subscriptions = 0;
+    std::unordered_map<std::string, std::size_t> subscriptions_by_group;
+    // A client address group's share of max_subscriptions_total (0: no limit): as set, else a
+    // sixteenth of the total, so that sixteen groups or more are needed to fill it.
+    std::size_t subscriptions_per_group() const {
+        return options.max_subscriptions_per_ip ? *options.max_subscriptions_per_ip : options.max_subscriptions_total / 16;
+    }
     net::io_context io;
     // Requests run on lanes, each with its own threads and its own limit: a slow kind can make
     // only its own lane busy. Quick requests (quick() above) have half as many threads as heavy
@@ -789,7 +816,7 @@ struct Rendered {
         bool rendered = false;
         std::vector<std::shared_ptr<std::string const>> transactions;
         std::unordered_map<::xrpl::AccountID, std::vector<std::uint32_t>> accounts;
-        std::unordered_map<std::string, std::vector<std::uint32_t>> books;
+        std::unordered_map<BookKey, std::vector<std::uint32_t>, BookKeyHash> books;  // by book_digest
         std::map<::xrpl::MPTID, std::vector<std::uint32_t>> mpts;  // MPTID has no std::hash
     };
     std::array<Version, 2> versions;  // by API version; the hub adds one a subscriber comes to need
@@ -834,17 +861,25 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     // the API version of the last subscribe request. A ledger's ledgerClosed message comes before
     // its transactions.
     bool ledger_stream = false, transactions_stream = false, subscribed = false, closed = false;
-    // The accounts and MPT issuances followed are kept sorted, 20 and 24 bytes each: as base58
-    // strings in a set, 10000 accounts took about 1 MB, a GB over a thousand sessions.
+    // The accounts, MPT issuances and books followed are kept sorted, 20, 24 and 32 bytes each
+    // (a book as book_digest): as base58 strings in a set, 10000 accounts took about 1 MB, a GB
+    // over a thousand sessions, and books as their keys' strings ~31 MB a session at the cap.
     std::vector<::xrpl::AccountID> accounts;
     std::vector<::xrpl::MPTID> mpts;
-    std::set<std::string> books;
+    std::vector<BookKey> books;
+    std::size_t counted = 0;  // of them, in server.subscriptions (none for an admin session)
+    // The address group whose share of the subscriptions the session's count against
+    // (Server::subscriptions_by_group), empty where none is: an admin session, and as with
+    // max_connections_per_ip one from this machine's own addresses while they are trusted
+    // (loopback_trusted; a local proxy's clients all arrive from there).
+    std::string group;
     // As xrpld 3.5.0: accounts, books (a book with `both` counts twice) and MPT issuances
     // together, at most kMaxSubscriptionsPerConnection (InfoSub.h; xrpld's
     // [max_subscriptions_per_connection] may change it), and at most kMaxSubscribeBookSnapshots
     // book snapshot pages a subscribe request (Tuning.h; `both` is two), each up to
     // kBookOffers.rDefault offers. Every followed account, book and issuance is matched against
-    // each ledger's transactions; a session at the cap holds a few MB (books most, as strings).
+    // each ledger's transactions; a session at the cap holds at most 3.2 MB of them (100,000
+    // books of 32 bytes), and the public sessions together at most max_subscriptions_total.
     static constexpr std::size_t max_subscriptions = 100'000, max_snapshots = 100, snapshot_offers = 60;
     unsigned api_version = 1;
     std::uint32_t seen = 0;  // the last ledger whose messages were sent
@@ -856,10 +891,19 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     std::deque<std::shared_ptr<Rendered>> backlog;
     bool joined = false, holding = false;
     WsSession(Server& s, beast::tcp_stream stream, std::string address, std::shared_ptr<net::ssl::context>, bool open)
-        : server(s), ws(std::in_place_type<Plain>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) { server.ws_sessions.insert(this); }
+        : server(s), ws(std::in_place_type<Plain>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) {
+        server.ws_sessions.insert(this); group = share_group();
+    }
     WsSession(Server& s, beast::ssl_stream<beast::tcp_stream> stream, std::string address, std::shared_ptr<net::ssl::context> context, bool open)
         : server(s), tls(std::move(context)), ws(std::in_place_type<Secure>, std::move(stream)), client(std::move(address)), unlimited(open), deadline(s.io) {
-        server.ws_sessions.insert(this);
+        server.ws_sessions.insert(this); group = share_group();
+    }
+    std::string share_group() const {
+        if (unlimited) return {};
+        beast::error_code ec;
+        auto address = net::ip::make_address(client, ec);
+        if (!ec && plain(address).is_loopback() && server.options.loopback_trusted) return {};
+        return address_group(client);
     }
     ~WsSession();
     template<class F> void with(F&& f) { std::visit([&](auto& s) { f(s); }, ws); }
@@ -986,11 +1030,8 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
         if (ledger_stream && ledger.closed) send(ledger.closed, true);
         if (!wants_transactions()) return;
         auto const& version = ledger.versions[api_version - 1];
-        // Books are a set, accounts and issuances sorted vectors.
-        auto contains = [](auto const& wanted, auto const& key) {
-            if constexpr (requires { wanted.contains(key); }) return wanted.contains(key);
-            else return std::binary_search(wanted.begin(), wanted.end(), key);
-        };
+        // Accounts, books and issuances are sorted vectors.
+        auto contains = [](auto const& wanted, auto const& key) { return std::binary_search(wanted.begin(), wanted.end(), key); };
         auto matching = [&contains](auto const& wanted, auto const& index) {
             std::vector<std::uint32_t> out;
             if (wanted.size() < index.size()) {
@@ -1013,6 +1054,19 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             if (b != by_book.end() && *b == i) { send(version.transactions[i], true); ++b; }
             if (m != by_mpt.end() && *m == i) { send(version.transactions[i], true); ++m; }
         }
+    }
+    // Brings server.subscriptions, and its address group's, to what this public session now
+    // holds (`now`; none when it ends).
+    void recount() { recount(accounts.size() + books.size() + mpts.size()); }
+    void recount(std::size_t now) {
+        if (unlimited) return;
+        server.subscriptions = server.subscriptions - counted + now;
+        if (!group.empty()) {
+            auto it = server.subscriptions_by_group.try_emplace(group, 0).first;
+            it->second = it->second - counted + now;
+            if (!it->second) server.subscriptions_by_group.erase(it);
+        }
+        counted = now;
     }
     bool wants_transactions() const { return transactions_stream || !accounts.empty() || !books.empty() || !mpts.empty(); }
     // As xrpld's ServerHandler::processSession: an error unwrapped beside the request (its
@@ -1062,7 +1116,7 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
         // Whatever fails, `subscribed` says what the session now follows.
         struct Recount {
             WsSession& s;
-            ~Recount() { s.subscribed = s.ledger_stream || s.transactions_stream || !s.accounts.empty() || !s.books.empty() || !s.mpts.empty(); }
+            ~Recount() { s.subscribed = s.ledger_stream || s.transactions_stream || !s.accounts.empty() || !s.books.empty() || !s.mpts.empty(); s.recount(); }
         } recount{*this};
         auto invalid = [] { return Failure{error(::xrpl::RpcInvalidParams)}; };
         // Every client here is a public one, and `url` (subscriptions sent to a URL) an admin's.
@@ -1071,12 +1125,28 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
         // before any part is read (received() refused one not valid).
         if (add) api_version = request.contains("api_version") ? std::clamp<unsigned>(request.at("api_version").get<unsigned>(), 1, 2) : 1;
         // The subscriptions a connection holds, against exceedsSubscriptionCap (InfoSub.h), and
-        // makeParamError's answer past it.
+        // makeParamError's answer past it. Then, for a public session, the ones all public
+        // sessions hold (Server::subscriptions, which counts this one's as of its last change:
+        // `counted`): past max_subscriptions_total the request is refused as the connection's
+        // cap refuses it, the parts before left applied, but answered tooBusy: it is the
+        // server's load, not the request, and a client may try again later (xrpld has no such
+        // limit; tooBusy is what it answers when it has no room for a request). Before the total,
+        // the client's own share, the ones its address group holds (Server::subscriptions_by_group,
+        // against subscriptions_per_group()), answered tooBusy too, but naming the address: it is
+        // this client's sessions that hold them.
         auto over = [this](std::size_t more) {
             auto now = accounts.size() + books.size() + mpts.size();
-            return more > max_subscriptions || now > max_subscriptions - more;
+            if (more > max_subscriptions || now > max_subscriptions - more) throw Failure{error(::xrpl::RpcInvalidParams, "Too many subscriptions for this connection.")};
+            if (unlimited) return;
+            if (auto share = server.subscriptions_per_group(); share && !group.empty()) {
+                auto it = server.subscriptions_by_group.find(group);
+                auto held = (it != server.subscriptions_by_group.end() ? it->second : 0) - counted + now;
+                if (held + more > share) throw Failure{error(::xrpl::RpcTooBusy, "Too many subscriptions from this address.")};
+            }
+            if (!server.options.max_subscriptions_total) return;
+            auto total = server.subscriptions - counted + now;
+            if (total + more > server.options.max_subscriptions_total) throw Failure{error(::xrpl::RpcTooBusy, "Too many subscriptions on this server.")};
         };
-        auto too_many = [] { return Failure{error(::xrpl::RpcInvalidParams, "Too many subscriptions for this connection.")}; };
         // Sorted ids added to (or taken from) a sorted list, in one merge.
         auto merge = [add](auto& list, auto const& ids) {
             std::remove_cvref_t<decltype(list)> out;
@@ -1126,7 +1196,7 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             if (!request.at("accounts").is_array()) throw invalid();
             auto ids = account_ids(request.at("accounts"));
             if (ids.empty()) throw Failure{error(::xrpl::RpcActMalformed)};
-            if (add && over(fresh(accounts, ids))) throw too_many();
+            if (add) over(fresh(accounts, ids));
             merge(accounts, ids);
         }
         if (request.contains("account_history_tx_stream")) {
@@ -1151,6 +1221,17 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
                 bool both = false, snapshot = false;
             };
             std::vector<Entry> entries;
+            // Unsubscribe's books, taken out together once every entry is read or one fails: one
+            // at a time, each moved the rest of the sorted list.
+            struct Stopped {
+                std::vector<BookKey>& books;
+                std::vector<BookKey> keys;
+                ~Stopped() {
+                    if (keys.empty()) return;
+                    std::sort(keys.begin(), keys.end());
+                    std::erase_if(books, [this](BookKey const& key) { return std::binary_search(keys.begin(), keys.end(), key); });
+                }
+            } stopped{books, {}};
             for (auto const& j : listed) {
                 auto side = [&](char const* name) { return j.contains(name) && (j.at(name).is_object() || j.at(name).is_null()); };
                 if (!j.is_object() || !side("taker_pays") || !side("taker_gets")) throw invalid();
@@ -1175,8 +1256,8 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
                     // Unsubscribe stops each entry's books as it reads it (a later entry that fails
                     // leaves them stopped). One never subscribed is nothing to stop.
                     try {
-                        books.erase(book_key_of(entry.book));
-                        if (entry.both) books.erase(book_key_of(::xrpl::reversed(entry.book)));
+                        stopped.keys.push_back(book_key_of(entry.book));
+                        if (entry.both) stopped.keys.push_back(book_key_of(::xrpl::reversed(entry.book)));
                     } catch (std::exception const&) {}
                     continue;
                 }
@@ -1189,15 +1270,16 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
                 std::size_t pages = 0;
                 for (auto const& entry : entries) if (entry.snapshot) pages += entry.both ? 2 : 1;
                 if (pages > max_snapshots) throw Failure{error(::xrpl::RpcInvalidParams, "Too many book snapshots in one request.")};
-                std::set<std::string> keys;
+                std::vector<BookKey> keys;
                 try {
                     for (auto const& entry : entries) {
-                        keys.insert(book_key_of(entry.book));
-                        if (entry.both) keys.insert(book_key_of(::xrpl::reversed(entry.book)));
+                        keys.push_back(book_key_of(entry.book));
+                        if (entry.both) keys.push_back(book_key_of(::xrpl::reversed(entry.book)));
                     }
                 } catch (std::exception const&) { throw Failure{error(::xrpl::RpcBadMarket)}; }
-                if (over(static_cast<std::size_t>(std::count_if(keys.begin(), keys.end(), [&](auto const& key) { return !books.contains(key); })))) throw too_many();
-                books.insert(keys.begin(), keys.end());
+                std::sort(keys.begin(), keys.end()); keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+                over(fresh(books, keys));
+                merge(books, keys);
                 for (auto const& entry : entries) {
                     if (!entry.snapshot) continue;
                     // getBookPage with the entry's taker, or noAccount().
@@ -1224,7 +1306,7 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             }
             if (ids.empty()) throw invalid();
             std::sort(ids.begin(), ids.end()); ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-            if (add && over(fresh(mpts, ids))) throw too_many();
+            if (add) over(fresh(mpts, ids));
             merge(mpts, ids);
         }
     }
@@ -1270,7 +1352,7 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             if (result.contains("error")) {
                 // No ledger to start after: the subscription is not made (the session had none).
                 self->ledger_stream = self->transactions_stream = self->subscribed = false;
-                self->accounts.clear(); self->books.clear(); self->mpts.clear();
+                self->accounts.clear(); self->books.clear(); self->mpts.clear(); self->recount();
                 answered(refused ? *refused : std::move(result));
                 return;
             }
@@ -1555,7 +1637,7 @@ struct StreamHub : std::enable_shared_from_this<StreamHub> {
             auto note = [position](std::vector<std::uint32_t>& positions) { if (positions.empty() || positions.back() != position) positions.push_back(position); };
             for (auto const& a : item.at("accounts"))
                 if (auto id = ::xrpl::parseBase58<::xrpl::AccountID>(a.get<std::string>())) note(out.accounts[*id]);
-            for (auto const& b : item.value("books", Json::array())) note(out.books[b.get<std::string>()]);
+            for (auto const& b : item.value("books", Json::array())) note(out.books[book_digest(b.get<std::string>())]);
             // The MPT issuances it concerns, as xrpld 3.5.0's pubMPTTransaction finds them
             // (TxMeta::getAffectedMPTs), whatever its result.
             for (auto const& m : item.value("mpt_issuances", Json::array())) {
@@ -1680,6 +1762,7 @@ void PathProxy::fail() {
 WsSession::~WsSession() {
     for (auto const& [text, stream] : outgoing) forget(*text, stream);
     server.ws_sessions.erase(this);
+    recount(0);
     // Admitted by the HTTP session that upgraded, which does not release a transferred connection.
     // An admin connection was never admitted.
     if (!unlimited) server.release(client);

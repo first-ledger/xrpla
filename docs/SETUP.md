@@ -391,7 +391,14 @@ The sections, by profile:
 
 `xrpla run` checks the serving settings before its first sync, to the bounds of the matching
 `xrpla serve` flags: `[serve] threads` 1-32, `max_connections` 1-1048576,
-`max_connections_per_ip` 0-1048576 (0: no limit), and `[storage] cache_mb` at most 1073741824.
+`max_connections_per_ip` 0-1048576 (0: no limit), `max_subscriptions_total` and
+`max_subscriptions_per_ip` 0-4294967296 (0: no limit), and `[storage] cache_mb` at most
+1073741824. `max_subscriptions_total` (default 2,000,000, about 64 MB) bounds the WebSocket
+subscriptions (accounts, books, MPT issuances) all public sessions hold together, and
+`max_subscriptions_per_ip` (default a sixteenth of the total, 125,000) what one client address
+(an IPv6 client's /64) holds of them; each session may still hold xrpld's 100,000. Past either,
+a subscribe adding more is answered `tooBusy`. As with `max_connections_per_ip`, this machine's
+own addresses are not held to the per-address share while `loopback_trusted` is true.
 `[serve] admin` is an optional `HOST:PORT` with no connection cap and no `tooBusy` on the local
 lanes, for clients inside this organisation. It shares those lanes (requests can wait), keeps
 the forwarded and `path_find` limits, and caps a WebSocket session at 256 MB queued and 1,024

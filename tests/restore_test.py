@@ -856,6 +856,7 @@ class Restore(unittest.TestCase):
         # server given them as flags would fail to start every 30 s).
         for key, value in (('serve.threads', 0), ('serve.threads', 33), ('serve.max_connections', 0),
                            ('serve.max_connections', (1 << 20) + 1), ('serve.max_connections_per_ip', (1 << 20) + 1),
+                           ('serve.max_subscriptions_total', (1 << 32) + 1), ('serve.max_subscriptions_per_ip', (1 << 32) + 1),
                            ('storage.cache_mb', (1 << 30) + 1)):
             section, name = key.split('.')
             config = self.root / 'etc-bounds' / 'xrpla.toml'

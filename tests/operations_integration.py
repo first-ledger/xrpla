@@ -22,8 +22,8 @@ sys.argv = sys.argv[:1]
 
 
 class WebSocket:
-    def __init__(self, port):
-        self.sock = socket.create_connection(('127.0.0.1', port), 10)
+    def __init__(self, port, source=None):
+        self.sock = socket.create_connection(('127.0.0.1', port), 10, source_address=(source, 0) if source else None)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         response = b''
@@ -997,6 +997,113 @@ class Operations(unittest.TestCase):
         self.assertEqual(ws.receive()['status'], 'success')  # two: exactly at the cap
         ws.send({'id': 13, 'command': 'subscribe', 'books': [dict(book, both=True)]})
         self.assertEqual(ws.receive()['status'], 'success')  # held already
+
+    def test_subscription_total(self):
+        # [serve] max_subscriptions_total: what all public sessions hold together (security audit
+        # 0.5.0, F1). Past it a subscribe adding more is answered tooBusy, the entries held
+        # already are not counted again, an unsubscribe or a closed session frees room, and the
+        # admin listener's sessions are not counted.
+        import hashlib
+        alphabet = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz'
+        def address(n):
+            body = bytes(1) + n.to_bytes(20, 'big')
+            data = int.from_bytes(body + hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4], 'big')
+            text = ''
+            while data: data, rest = divmod(data, 58); text = alphabet[rest] + text
+            return 'r' + text
+        accounts = [address(n) for n in range(1 << 152, (1 << 152) + 40)]
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0)); admin = sock.getsockname()[1]
+        port = self.serve('--max-subscriptions-total', 10, '--admin', f'127.0.0.1:{admin}')
+        def session(at):
+            ws = WebSocket(at); self.addCleanup(ws.sock.close); ws.sock.settimeout(30); return ws
+        def ask(ws, **request):
+            ws.send({'id': 1, 'command': request.pop('command', 'subscribe'), **request})
+            while True:  # stream messages may come between the answers
+                answer = ws.receive()
+                if answer.get('type') == 'response': return answer
+        def busy(answer): return (answer.get('error'), answer.get('error_message')) == ('tooBusy', 'Too many subscriptions on this server.')
+        book = {'taker_pays': {'currency': 'XRP'}, 'taker_gets': {'currency': 'USD', 'issuer': accounts[0]}}
+        a, b = session(port), session(port)
+        self.assertEqual(ask(a, accounts=accounts[:6])['status'], 'success')
+        self.assertTrue(busy(ask(b, accounts=accounts[10:15])))
+        self.assertEqual(ask(b, accounts=accounts[10:14])['status'], 'success')  # ten: exactly at the total
+        self.assertEqual(ask(a, accounts=accounts[:6])['status'], 'success')     # held already
+        for request in ({'books': [dict(book, both=True)]}, {'mpt_issuances': ['00000001' + 'AB' * 20]}, {'accounts': [accounts[20]]}):
+            self.assertTrue(busy(ask(b, **request)), request)
+        self.assertEqual(ask(a, command='unsubscribe', accounts=accounts[:2])['status'], 'success')
+        self.assertEqual(ask(b, books=[dict(book, both=True)])['status'], 'success')  # two: the room freed
+        self.assertTrue(busy(ask(b, accounts=[accounts[21]])))
+        self.assertEqual(ask(b, command='unsubscribe', books=[dict(book, both=True)])['status'], 'success')
+        self.assertEqual(ask(b, mpt_issuances=['00000001' + 'AB' * 20], accounts=[accounts[21]])['status'], 'success')
+        # A closed session's subscriptions are freed with it.
+        a.sock.close()
+        for _ in range(100):
+            answer = ask(b, accounts=accounts[22:26])
+            if answer['status'] == 'success': break
+            self.assertTrue(busy(answer)); time.sleep(.05)
+        else:
+            self.fail('a closed session kept its subscriptions')
+        # Admin sessions are not counted, and fill none of the room.
+        c = session(admin)
+        self.assertEqual(ask(c, accounts=accounts[:30])['status'], 'success')
+        self.assertTrue(busy(ask(b, accounts=[accounts[30]])))
+        c.sock.close()
+        d = session(port)
+        self.assertTrue(busy(ask(d, accounts=[accounts[31]])))
+        self.assertEqual(ask(b, command='unsubscribe', accounts=accounts[22:26])['status'], 'success')
+        self.assertEqual(ask(d, accounts=accounts[31:35])['status'], 'success')
+
+    def test_subscription_share_per_address(self):
+        # [serve] max_subscriptions_per_ip: of the total, what one client address (an IPv6 client's
+        # /64) holds, so one client cannot take it all from the others (security audit 0.5.0, F1).
+        # Two addresses here are 127.0.0.1 and 127.0.0.2, both this machine's: Linux routes all
+        # of 127/8 to loopback, and a client may bind any of them as its source. With loopback
+        # trusted (the default) they are not held to the share, as with max_connections_per_ip.
+        import hashlib
+        alphabet = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz'
+        def address(n):
+            body = bytes(1) + n.to_bytes(20, 'big')
+            data = int.from_bytes(body + hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4], 'big')
+            text = ''
+            while data: data, rest = divmod(data, 58); text = alphabet[rest] + text
+            return 'r' + text
+        accounts = [address(n) for n in range(1 << 152, (1 << 152) + 40)]
+        def session(at, source=None):
+            ws = WebSocket(at, source); self.addCleanup(ws.sock.close); ws.sock.settimeout(30); return ws
+        def ask(ws, **request):
+            ws.send({'id': 1, 'command': request.pop('command', 'subscribe'), **request})
+            while True:
+                answer = ws.receive()
+                if answer.get('type') == 'response': return answer
+        def mine(answer): return (answer.get('error'), answer.get('error_message')) == ('tooBusy', 'Too many subscriptions from this address.')
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0)); admin = sock.getsockname()[1]
+        port = self.serve('--no-loopback-trust', '--max-subscriptions-total', 100, '--max-subscriptions-per-ip', 10, '--admin', f'127.0.0.1:{admin}')
+        a1, a2, other = session(port, '127.0.0.1'), session(port, '127.0.0.1'), session(port, '127.0.0.2')
+        self.assertEqual(ask(a1, accounts=accounts[:6])['status'], 'success')
+        self.assertTrue(mine(ask(a2, accounts=accounts[10:15])))                    # the address's sessions together
+        self.assertEqual(ask(a2, accounts=accounts[10:14])['status'], 'success')     # ten: exactly its share
+        self.assertTrue(mine(ask(a1, mpt_issuances=['00000001' + 'AB' * 20])))
+        self.assertEqual(ask(a1, accounts=accounts[:6])['status'], 'success')        # held already
+        self.assertEqual(ask(other, accounts=accounts[20:30])['status'], 'success')  # another address: its own share
+        self.assertTrue(mine(ask(other, accounts=[accounts[30]])))
+        self.assertEqual(ask(a1, command='unsubscribe', accounts=accounts[:2])['status'], 'success')
+        self.assertEqual(ask(a2, books=[{'taker_pays': {'currency': 'XRP'}, 'taker_gets': {'currency': 'USD', 'issuer': accounts[0]}, 'both': True}])['status'], 'success')
+        a1.sock.close()                                                              # a closed session's share is freed
+        for _ in range(100):
+            answer = ask(a2, accounts=accounts[31:35])
+            if answer['status'] == 'success': break
+            self.assertTrue(mine(answer)); time.sleep(.05)
+        else:
+            self.fail('a closed session kept its share')
+        self.assertEqual(ask(session(admin), accounts=accounts[:30])['status'], 'success')  # admin: not counted
+        # Not set: a sixteenth of the total. Trusted loopback: not held to it.
+        port = self.serve('--no-loopback-trust', '--max-subscriptions-total', 32)
+        self.assertTrue(mine(ask(session(port), accounts=accounts[:3])))
+        self.assertEqual(ask(session(port), accounts=accounts[:2])['status'], 'success')
+        port = self.serve('--max-subscriptions-total', 32, '--max-subscriptions-per-ip', 2)
+        self.assertEqual(ask(session(port), accounts=accounts[:20])['status'], 'success')
 
     def test_websocket_requests_are_answered_as_each_is_ready(self):
         # A session's requests run alongside each other and are answered by id as each is ready:
