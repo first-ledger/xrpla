@@ -52,7 +52,7 @@ sudo apt install xrpla
 ```
 
 See [Install XRPLA](docs/guides/install.md) for the packages, building with Docker or from
-source, and the runtime dependencies. XRPLA is built on libxrpl 3.5.0 and RocksDB 10.5.1, and
+source, and the runtime dependencies. XRPLA 0.5.0 is built on libxrpl 3.5.0 and RocksDB 10.5.1, and
 restores into xrpld 3.4 and 3.5 and Clio 2.7/2.8 databases.
 
 ## Licence
