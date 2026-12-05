@@ -443,10 +443,15 @@ public:
         std::shared_lock swapping(swap_);
         check(opened().Write({}, &batch));
     }
-    // Waits for the batch being written in the background. Should it have failed, its nodes go
-    // back to wait with the others (written by the next write) and the error is thrown.
-    void finish_writing() {
-        std::lock_guard writing(writer_mutex_);
+    // Nodes are stored from two threads at once (a ledger's transaction tree is flushed on a
+    // pool thread while its state tree is), so a batch is handed over under writer_mutex_ from
+    // waiting for the one in flight until the next is started: another thread cannot swap
+    // writing_batch_ while the writer still reads it. Lock order: writer_mutex_, then
+    // pending_mutex_ (the writer thread takes only the latter).
+    // Waits for the batch being written in the background (writer_mutex_ held). Should it have
+    // failed, its nodes go back to wait with the others (written by the next write) and the
+    // error is thrown.
+    void finish_writing_locked() {
         if (!writer_.valid()) return;
         try { writer_.get(); }
         catch (...) {
@@ -456,21 +461,26 @@ public:
             throw;
         }
     }
+    void finish_writing() {
+        std::lock_guard writing(writer_mutex_);
+        finish_writing_locked();
+    }
     void write_pending() {
-        finish_writing();
+        std::lock_guard writing(writer_mutex_);
+        finish_writing_locked();
         std::lock_guard lock(pending_mutex_);
         if (!pending_batch_.Count()) return;
         write_batch(pending_batch_);
         pending_batch_.Clear(); pending_.clear();
     }
     void write_pending_in_background() {
-        finish_writing();  // one batch at a time in flight
+        std::lock_guard writing(writer_mutex_);
+        finish_writing_locked();  // one batch at a time in flight
         {
             std::lock_guard lock(pending_mutex_);
             if (!pending_batch_.Count()) return;
             std::swap(writing_batch_, pending_batch_); std::swap(writing_, pending_);
         }
-        std::lock_guard writing(writer_mutex_);
         writer_ = std::async(std::launch::async, [this] {
             write_batch(writing_batch_);  // only this thread touches the batch until finish_writing
             std::lock_guard lock(pending_mutex_);
