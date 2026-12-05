@@ -1,5 +1,6 @@
 // Validated ledgers from the peer network (peer_ledgers.hpp).
 #include "peer_ledgers.hpp"
+#include "wire.hpp"
 #include <xrpla/core/format.hpp>
 #include <xrpl/proto/xrpl.pb.h>
 #include <xrpl/basics/IntrusivePointer.ipp>
@@ -79,6 +80,9 @@ constexpr std::size_t batch_nodes = 128;
 constexpr double request_fee = 250, request_budget = 2500;
 // Requests out at once to one peer, and to all; batches of one nodes() call fetched at once.
 constexpr unsigned peer_in_flight = 6, total_in_flight = 32, batch_workers = 8;
+// Of those, what speculative fetches may take (PeerLedgers::Fetch): the rest, and half of each
+// peer's budget, stay for the fetches a quorum stands behind.
+constexpr unsigned speculative_peer_in_flight = 4, speculative_in_flight = 16;
 // A ledger's tree, a level per round or more, is at most 65 levels deep; more rounds than this
 // means peers are not supplying it.
 constexpr int tree_rounds = 80;
@@ -140,7 +144,7 @@ struct PeerLedgers::Impl {
         std::atomic<clock::rep> missed_at{0};
         // Impl::mutex held: copies out to it, and its peer's charges (Impl::charges).
         std::vector<Waiting> waiting;
-        unsigned in_flight = 0;
+        unsigned in_flight = 0, speculative = 0;
         std::shared_ptr<Charge> charge;
         // The ledgers the peer says it holds (its status messages; 0: not said yet). Most keep
         // only recent ones: a ledger hours old is asked of peers that hold it.
@@ -173,7 +177,7 @@ struct PeerLedgers::Impl {
     };
     mutable std::mutex mutex;  // slots, candidates, backoff, each slot's waiting, in-flight and charges
     std::condition_variable freed;  // a copy came back (a slot may take another)
-    unsigned in_flight = 0;
+    unsigned in_flight = 0, speculative_out = 0;  // copies out, and of them speculative ones
     std::vector<std::shared_ptr<Slot>> slots;
     // By endpoint; one no slot holds is forgotten five minutes after its last charge.
     std::map<std::string, std::shared_ptr<Charge>> charges;
@@ -370,12 +374,17 @@ struct PeerLedgers::Impl {
     // out, or whose next request would take what it has charged this node past
     // `request_budget`, waits, as all do once `total_in_flight` are out. The slot returned has
     // the copy counted and charged; with `wait` false (a copy to keep a slow one company), only
-    // an untried peer is taken, and null when none may take it now.
-    std::shared_ptr<Slot> pick(std::uint32_t sequence, std::vector<std::shared_ptr<Slot>> const& tried, bool wait) {
+    // an untried peer is taken, and null when none may take it now. A speculative `fetch` keeps
+    // to its share (speculative_*), and one cancelled stops waiting; `speculative` says how the
+    // copy was counted (settle gives it back the same way).
+    std::shared_ptr<Slot> pick(std::uint32_t sequence, std::vector<std::shared_ptr<Slot>> const& tried, bool wait, PeerLedgers::Fetch const* fetch, bool& speculative) {
         thread_local std::mt19937 random{std::random_device{}()};
         std::unique_lock lock(mutex);
         std::optional<clock::time_point> give_up;  // 60 s from when no session was open
         while (!stopping) {
+            if (fetch && fetch->cancelled) throw Error("Fetch cancelled");
+            speculative = fetch && fetch->speculative;
+            auto budget = speculative ? request_budget / 2 : request_budget;
             auto now = clock::now();
             std::shared_ptr<Slot> best;
             double best_score = 0;
@@ -383,7 +392,8 @@ struct PeerLedgers::Impl {
             for (auto const& slot : slots) {
                 if (!slot->session->open()) continue;
                 open = true;
-                if (slot->in_flight >= peer_in_flight || slot->charge->balance(now) + request_fee / 32 > request_budget) continue;
+                if (slot->in_flight >= peer_in_flight || slot->charge->balance(now) + request_fee / 32 > budget) continue;
+                if (speculative && slot->speculative >= speculative_peer_in_flight) continue;
                 bool untried = std::find(tried.begin(), tried.end(), slot) == tried.end();
                 if (!wait && !untried) continue;
                 auto ms = slot->answer_ms.load();
@@ -393,8 +403,9 @@ struct PeerLedgers::Impl {
                     best = slot; best_score = score; best_untried = untried;
                 }
             }
-            if (best && in_flight < total_in_flight) {
+            if (best && in_flight < total_in_flight && !(speculative && speculative_out >= speculative_in_flight)) {
                 ++best->in_flight; ++in_flight;
+                if (speculative) { ++best->speculative; ++speculative_out; }
                 auto& charge = *best->charge;
                 charge.charged = charge.balance(now) * 32 + request_fee;
                 charge.at = now;
@@ -410,11 +421,12 @@ struct PeerLedgers::Impl {
         throw Error("No peer is connected");
     }
     // A copy is done with: no longer matched to replies, nor counted as out.
-    void settle(Slot& slot, std::uint64_t copy) {
+    void settle(Slot& slot, std::uint64_t copy, bool speculative) {
         {
             std::lock_guard lock(mutex);
             std::erase_if(slot.waiting, [&](Waiting const& w) { return w.copy == copy; });
             --slot.in_flight; --in_flight;
+            if (speculative) { --slot.speculative; --speculative_out; }
         }
         freed.notify_all();
     }
@@ -424,10 +436,10 @@ struct PeerLedgers::Impl {
     // the peer's usual time (at least 500 ms, at most 3 s) also goes to another peer, and the
     // first good answer is used, as xrpld asks more peers when one is slow. At most two copies
     // are out at once, six in all; a peer that has not answered in 10 s has missed (counted as a
-    // 10 s answer), and three misses in a row drop it.
+    // 10 s answer), and three misses in a row drop it. A cancelled `fetch` gives up within 100 ms.
     protocol::TMLedgerData request(protocol::TMGetLedger const& message, std::uint32_t sequence,
-                                   std::function<bool(protocol::TMLedgerData const&)> const& accept) {
-        struct Sent { std::uint64_t copy; std::shared_ptr<Slot> slot; clock::time_point at; };
+                                   std::function<bool(protocol::TMLedgerData const&)> const& accept, PeerLedgers::Fetch const* fetch) {
+        struct Sent { std::uint64_t copy; std::shared_ptr<Slot> slot; clock::time_point at; bool speculative; };
         auto replies = std::make_shared<Replies>();
         std::set<std::string> ids(message.nodeids().begin(), message.nodeids().end());
         std::vector<Sent> out;  // copies not yet answered
@@ -437,13 +449,14 @@ struct PeerLedgers::Impl {
         auto hedge_after = clock::time_point{};  // when no peer could take a copy, the next try
         auto send = [&](bool wait) {
             std::shared_ptr<Slot> slot;
-            try { slot = pick(sequence, tried, wait); } catch (std::exception const&) { if (wait) throw; }  // a copy out is still waited for
+            bool speculative = false;
+            try { slot = pick(sequence, tried, wait, fetch, speculative); } catch (std::exception const&) { if (wait) throw; }  // a copy out is still waited for
             if (!slot) return false;
             auto copy = ++copies;
             { std::lock_guard lock(mutex); slot->waiting.push_back({copy, message.ledgerhash(), message.itype(), ids, replies}); }
             ++requests; ++sends; tried.push_back(slot);
-            try { slot->session->send(protocol::mtGET_LEDGER, message); out.push_back({copy, slot, clock::now()}); }
-            catch (std::exception const& error) { last = error.what(); settle(*slot, copy); }
+            try { slot->session->send(protocol::mtGET_LEDGER, message); out.push_back({copy, slot, clock::now(), speculative}); }
+            catch (std::exception const& error) { last = error.what(); settle(*slot, copy, speculative); }
             return true;
         };
         auto patience = [](Slot const& slot) {
@@ -454,8 +467,9 @@ struct PeerLedgers::Impl {
         auto strike = [&](Sent const& sent, char const* why) {
             if (!(sequence && sent.slot->lacks(sequence)) && sent.slot->missed(sent.at)) sent.slot->session->close(why);
         };
-        auto give_up = [&] { replies->finish(); for (auto const& sent : out) settle(*sent.slot, sent.copy); };
+        auto give_up = [&] { replies->finish(); for (auto const& sent : out) settle(*sent.slot, sent.copy, sent.speculative); };
         while (!stopping) {
+            if (fetch && fetch->cancelled) { give_up(); throw Error("Fetch cancelled"); }
             if (out.empty()) {
                 if (sends >= 6) break;
                 if (sends) ++retries;
@@ -468,6 +482,7 @@ struct PeerLedgers::Impl {
             bool may_hedge = out.size() < 2 && sends < 6;
             auto wake = out.front().at + std::chrono::seconds(10);
             if (may_hedge) wake = std::min(wake, due);
+            if (fetch) wake = std::min(wake, clock::now() + std::chrono::milliseconds(100));  // to notice a cancel
             std::optional<std::pair<std::uint64_t, protocol::TMLedgerData>> reply;
             {
                 std::unique_lock lock(replies->mutex);
@@ -479,7 +494,7 @@ struct PeerLedgers::Impl {
                 auto it = std::find_if(out.begin(), out.end(), [&](Sent const& s) { return s.copy == reply->first; });
                 if (it == out.end()) continue;
                 auto sent = *it; out.erase(it);
-                settle(*sent.slot, sent.copy);
+                settle(*sent.slot, sent.copy, sent.speculative);
                 auto const& endpoint = sent.slot->session->info().endpoint;
                 if (reply->second.has_error()) {
                     sent.slot->answered(now - sent.at);
@@ -498,7 +513,7 @@ struct PeerLedgers::Impl {
             for (auto it = out.begin(); it != out.end();) {
                 bool ended = !it->slot->session->open();
                 if (!ended && now - it->at < std::chrono::seconds(10)) { ++it; continue; }
-                settle(*it->slot, it->copy);
+                settle(*it->slot, it->copy, it->speculative);
                 last = "peer " + it->slot->session->info().endpoint + (ended ? " closed" : " did not answer");
                 ++unanswered;
                 if (!ended) strike(*it, "did not answer 3 requests in a row");
@@ -513,7 +528,8 @@ struct PeerLedgers::Impl {
         throw Error("Peers could not supply ledger data: " + last);
     }
     // One batch of node IDs: the nodes of the first reply that brings some that check.
-    std::map<std::string, Node> batch(Bytes const& ledger, protocol::TMLedgerInfoType type, Wanted const& wanted, unsigned depth, std::uint32_t sequence) {
+    std::map<std::string, Node> batch(Bytes const& ledger, protocol::TMLedgerInfoType type, Wanted const& wanted, unsigned depth, std::uint32_t sequence,
+                                      PeerLedgers::Fetch const* fetch) {
         protocol::TMGetLedger message;
         message.set_itype(type);
         message.set_ledgerhash(ledger);
@@ -525,14 +541,15 @@ struct PeerLedgers::Impl {
             if (!checked || checked->empty()) return false;
             found = std::move(*checked);
             return true;
-        });
+        }, fetch);
         return found;
     }
     // Nodes of one of the ledger's trees by node ID, each checked against its expected hash, and
     // the nodes below them replies carry (queryDepth), checked against their parents. Batches go
     // out `batch_workers` at a time; asked-for nodes no reply carried (a reply stops at 8,192
     // nodes) are asked for again while each round brings some.
-    std::map<std::string, Node> nodes(Bytes const& ledger, protocol::TMLedgerInfoType type, Wanted const& wanted, unsigned depth, std::uint32_t sequence) {
+    std::map<std::string, Node> nodes(Bytes const& ledger, protocol::TMLedgerInfoType type, Wanted const& wanted, unsigned depth, std::uint32_t sequence,
+                                      PeerLedgers::Fetch const* fetch = nullptr) {
         std::map<std::string, Node> found;
         Wanted remaining = wanted;
         for (int round = 0; !remaining.empty() && round < tree_rounds; ++round) {
@@ -546,7 +563,7 @@ struct PeerLedgers::Impl {
             std::exception_ptr error;
             auto work = [&] {
                 for (std::size_t i; (i = next++) < batches.size();) {
-                    try { got[i] = batch(ledger, type, batches[i], depth, sequence); }
+                    try { got[i] = batch(ledger, type, batches[i], depth, sequence, fetch); }
                     catch (...) {
                         std::lock_guard lock(failed);
                         if (!error) error = std::current_exception();
@@ -568,7 +585,7 @@ struct PeerLedgers::Impl {
         return found;
     }
     // The objects at `keys` (PeerLedgers::objects), starting from nodes already fetched.
-    std::vector<Bytes> objects(Header const& header, std::vector<Bytes> const& keys, std::map<std::string, Node> have);
+    std::vector<Bytes> objects(Header const& header, std::vector<Bytes> const& keys, std::map<std::string, Node> have, PeerLedgers::Fetch const* fetch = nullptr);
 };
 
 PeerLedgers::PeerLedgers(Options options, std::function<void(Bytes const&)> on_validation, std::function<void(Bytes const&)> on_manifest)
@@ -597,7 +614,7 @@ PeerLedgers::~PeerLedgers() {
     { std::lock_guard lock(m.mutex); slots = m.slots; }
     for (auto& slot : slots) if (slot->reader.joinable()) slot->reader.join();
 }
-Header PeerLedgers::header(Bytes const& hash, std::uint32_t sequence) {
+Header PeerLedgers::header(Bytes const& hash, std::uint32_t sequence, Fetch const* fetch) {
     protocol::TMGetLedger message;
     message.set_itype(protocol::liBASE);
     message.set_ledgerhash(hash);
@@ -610,11 +627,11 @@ Header PeerLedgers::header(Bytes const& hash, std::uint32_t sequence) {
             if (from_hex(header.hash) != hash) return false;
             found = std::move(header);
             return true;
-        });
+        }, fetch);
     } catch (std::exception const& error) { throw Error("Peers sent no header for ledger " + to_hex(hash) + ": " + error.what()); }
     return *found;
 }
-std::vector<TransactionRecord> PeerLedgers::transactions(Header const& header) {
+std::vector<TransactionRecord> PeerLedgers::transactions(Header const& header, Fetch const* fetch) {
     auto ledger = from_hex(header.hash);
     auto root = to_uint256(from_hex(header.transaction_hash));
     std::vector<TransactionRecord> result;
@@ -626,7 +643,7 @@ std::vector<TransactionRecord> PeerLedgers::transactions(Header const& header) {
     Wanted walk;
     for (int round = 0; !missing.empty(); ++round) {
         auto before = have.size();
-        if (round < tree_rounds) have.merge(impl_->nodes(ledger, protocol::liTX_NODE, missing, 3, header.sequence));
+        if (round < tree_rounds) have.merge(impl_->nodes(ledger, protocol::liTX_NODE, missing, 3, header.sequence, fetch));
         if (have.size() == before) throw Error("Peers did not supply the transaction tree of ledger " + header.hash);
         walk = std::move(missing); missing.clear();
         // Walk down from each requested node, checking children against their parents.
@@ -653,19 +670,20 @@ std::vector<TransactionRecord> PeerLedgers::transactions(Header const& header) {
 std::vector<Bytes> PeerLedgers::objects(Header const& header, std::vector<Bytes> const& keys) {
     return impl_->objects(header, keys, {});
 }
-PeerLedgers::Contents PeerLedgers::contents(Header const& header, std::function<std::vector<Bytes>(std::vector<TransactionRecord> const&)> const& keys_of) {
+PeerLedgers::Contents PeerLedgers::contents(Header const& header, std::function<std::vector<Bytes>(std::vector<TransactionRecord> const&)> const& keys_of,
+                                            Fetch const* fetch) {
     auto ledger = from_hex(header.hash);
     auto root = to_uint256(from_hex(header.account_hash));
     auto top = std::async(std::launch::async, [&] {
-        return impl_->nodes(ledger, protocol::liAS_NODE, {{r::SHAMapNodeID(), root}}, 2, header.sequence);
+        return impl_->nodes(ledger, protocol::liAS_NODE, {{r::SHAMapNodeID(), root}}, 2, header.sequence, fetch);
     });
     Contents result;
-    try { result.transactions = transactions(header); } catch (...) { top.wait(); throw; }
+    try { result.transactions = transactions(header, fetch); } catch (...) { top.wait(); throw; }
     result.keys = keys_of(result.transactions);
-    result.values = impl_->objects(header, result.keys, top.get());
+    result.values = impl_->objects(header, result.keys, top.get(), fetch);
     return result;
 }
-std::vector<Bytes> PeerLedgers::Impl::objects(Header const& header, std::vector<Bytes> const& keys, std::map<std::string, Node> have) {
+std::vector<Bytes> PeerLedgers::Impl::objects(Header const& header, std::vector<Bytes> const& keys, std::map<std::string, Node> have, PeerLedgers::Fetch const* fetch) {
     auto ledger = from_hex(header.hash);
     std::vector<Bytes> values(keys.size());
     // Each key's path through the state tree, one level per round of requests.
@@ -681,7 +699,7 @@ std::vector<Bytes> PeerLedgers::Impl::objects(Header const& header, std::vector<
         // The first round asks for the root and the two levels below it at once (nearly all of
         // them change with every ledger); later rounds for each path's next node.
         bool top = wanted.size() == 1 && wanted.front().first.isRoot();
-        if (!wanted.empty()) have.merge(nodes(ledger, protocol::liAS_NODE, wanted, top ? 2 : 0, header.sequence));
+        if (!wanted.empty()) have.merge(nodes(ledger, protocol::liAS_NODE, wanted, top ? 2 : 0, header.sequence, fetch));
         std::vector<Path> next;
         for (auto& path : open) {
             auto it = have.find(path.id.getRawString());
@@ -845,6 +863,149 @@ void PeerLedgers::learn(std::vector<std::string> const& endpoints) {
     for (auto const& endpoint : endpoints) impl_->remember(endpoint);
 }
 NodeIdentity const& PeerLedgers::identity() const { return impl_->identity; }
+
+PeerLedger fetch_peer_ledger(PeerLedgers& peers, Header header, PeerLedgers::Fetch const* fetch) {
+    auto contents = peers.contents(header, [&](std::vector<TransactionRecord> const& transactions) {
+        auto closing = closing_keys(header.sequence);
+        std::set<Bytes> keys(closing.begin(), closing.end());
+        for (auto const& record : transactions)
+            for (auto& key : wire::summarize(record).keys) keys.insert(std::move(key));
+        return std::vector<Bytes>(keys.begin(), keys.end());
+    }, fetch);
+    return {std::move(header), std::move(contents.transactions), std::move(contents.keys), std::move(contents.values)};
+}
+
+PeerAhead::~PeerAhead() {
+    std::vector<Worker> workers;
+    { std::lock_guard lock(mutex_); workers.swap(workers_); }
+    for (auto& worker : workers) worker.fetch->cancelled = true;
+    for (auto& worker : workers) worker.thread.join();
+}
+bool PeerAhead::start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
+    std::lock_guard lock(mutex_);
+    reap();
+    auto& fetches = fetching_[seq];
+    if (auto found = fetches.find(hash); found != fetches.end() && !failed(found->second.future)) return true;
+    // Once a quorum stands behind a fetch of the ledger, what peers announce adds nothing.
+    for (auto const& [other, entry] : fetches) if (!entry.fetch->speculative) return false;
+    // One hash per ledger: the one before (another hash, or this one failed) is cancelled. Two
+    // peers can announce a new hash every round; without this each would be one more thread
+    // waiting for peers to send a ledger that does not exist, holding request slots meanwhile.
+    for (auto& [other, entry] : fetches) entry.fetch->cancelled = true;
+    fetches.clear();
+    if (hashes_[seq] >= speculative_hashes) return false;  // the quorum's hash comes by settle
+    std::size_t speculating = 0;
+    for (auto const& worker : workers_) if (!*worker.done && worker.fetch->speculative) ++speculating;
+    if (speculating >= speculative_workers) return false;
+    ++hashes_[seq];
+    launch(peers, seq, hash, std::nullopt, true);
+    return true;
+}
+std::shared_future<PeerLedger> PeerAhead::start(PeerLedgers& peers, Header const& header) {
+    std::lock_guard lock(mutex_);
+    return launch(peers, header.sequence, header.hash, header, false);
+}
+void PeerAhead::settle(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(fetching_[seq], [&](auto& fetch) {
+        if (fetch.first == hash) return false;
+        fetch.second.fetch->cancelled = true;
+        return true;
+    });
+    launch(peers, seq, hash, std::nullopt, false);
+}
+bool PeerAhead::started(std::uint32_t seq) {
+    std::lock_guard lock(mutex_);
+    auto it = fetching_.find(seq);
+    return it != fetching_.end() && !it->second.empty();
+}
+bool PeerAhead::started(std::uint32_t seq, std::string const& hash) { std::lock_guard lock(mutex_); return find(seq, hash) != nullptr; }
+std::optional<std::shared_future<PeerLedger>> PeerAhead::get(std::uint32_t seq, std::string const& hash) {
+    std::lock_guard lock(mutex_);
+    auto found = find(seq, hash);
+    return found ? std::optional(found->future) : std::nullopt;
+}
+std::pair<std::uint32_t, std::string> PeerAhead::ready_through(std::uint32_t first, std::string hash, std::uint32_t limit) {
+    std::lock_guard lock(mutex_);
+    auto last = first;
+    for (auto seq = first + 1; seq <= limit; ++seq) {
+        auto it = fetching_.find(seq);
+        if (it == fetching_.end()) break;
+        std::optional<std::string> child;
+        for (auto const& [candidate, entry] : it->second) {
+            if (entry.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+            try { if (entry.future.get().header.parent_hash == hash) { child = candidate; break; } }
+            catch (std::exception const&) {}  // a fetch that failed: started again later
+        }
+        if (!child) break;
+        last = seq; hash = std::move(*child);
+    }
+    return {last, hash};
+}
+void PeerAhead::forget_through(std::uint32_t seq) {
+    std::lock_guard lock(mutex_);
+    for (auto it = fetching_.begin(); it != fetching_.upper_bound(seq); it = fetching_.erase(it))
+        for (auto& [hash, entry] : it->second) entry.fetch->cancelled = true;
+    hashes_.erase(hashes_.begin(), hashes_.upper_bound(seq));
+    reap();
+}
+std::pair<std::size_t, std::size_t> PeerAhead::running() {
+    std::lock_guard lock(mutex_);
+    reap();
+    std::size_t speculative = 0;
+    for (auto const& worker : workers_) if (worker.fetch->speculative) ++speculative;
+    return {workers_.size(), speculative};
+}
+PeerAhead::Entry const* PeerAhead::find(std::uint32_t seq, std::string const& hash) const {
+    auto it = fetching_.find(seq);
+    if (it == fetching_.end()) return nullptr;
+    auto fetch = it->second.find(hash);
+    return fetch == it->second.end() ? nullptr : &fetch->second;
+}
+// Under the lock. Its result goes through a promise, so dropping the future never waits.
+// A fetch of the ledger already started is shared, unless it has failed: then it is started
+// again (the batch waiting on it would otherwise fail with it, and every batch after). One
+// started speculatively and now wanted by a quorum is no longer speculative: no announcement
+// can cancel it, and its requests are no longer held to the speculative share.
+std::shared_future<PeerLedger> PeerAhead::launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known, bool speculative) {
+    reap();
+    auto& fetches = fetching_[seq];
+    if (auto found = fetches.find(hash); found != fetches.end()) {
+        if (!failed(found->second.future)) {
+            if (!speculative) found->second.fetch->speculative = false;
+            return found->second.future;
+        }
+        fetches.erase(found);
+    }
+    auto promise = std::make_shared<std::promise<PeerLedger>>();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto fetch = std::make_shared<PeerLedgers::Fetch>();
+    fetch->speculative = speculative;
+    std::thread thread([&peers, seq, hash, known = std::move(known), promise, done, fetch] {
+        try {
+            auto header = known ? *known : peers.header(from_hex(hash), seq, fetch.get());  // checked: it hashes to `hash`
+            if (header.sequence != seq) throw Error("Validated ledger hash names another sequence");
+            promise->set_value(fetch_peer_ledger(peers, std::move(header), fetch.get()));
+        } catch (...) { promise->set_exception(std::current_exception()); }
+        *done = true;
+    });
+    auto future = promise->get_future().share();
+    fetches.emplace(hash, Entry{future, fetch});
+    workers_.push_back({std::move(thread), std::move(done), std::move(fetch)});
+    return future;
+}
+bool PeerAhead::failed(std::shared_future<PeerLedger> const& fetch) {
+    if (fetch.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    try { fetch.get(); return false; } catch (...) { return true; }
+}
+// Joins the threads of fetches that have ended (taken, abandoned or cancelled).
+void PeerAhead::reap() {
+    for (auto it = workers_.begin(); it != workers_.end();) {
+        if (!*it->done) { ++it; continue; }
+        it->thread.join();
+        it = workers_.erase(it);
+    }
+}
 
 Json peer_ledger(std::vector<std::string> const& peers, std::string const& hash, std::uint32_t network_id, fs::path const& identity) {
     PeerLedgers::Options options;

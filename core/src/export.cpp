@@ -957,145 +957,6 @@ struct Baseline {
     Header header;
     std::function<void(std::function<void(ObjectRecord const&)> const&)> objects;
 };
-// A ledger read from peers before its verification: its header, its transactions, and the
-// objects they and the ledger's close touched (each read along a path checked against the header).
-struct PeerLedger {
-    Header header;
-    std::vector<TransactionRecord> transactions;
-    std::vector<Bytes> keys, values;
-};
-PeerLedger fetch_peer_ledger(PeerLedgers& peers, Header header) {
-    auto contents = peers.contents(header, [&](std::vector<TransactionRecord> const& transactions) {
-        auto closing = closing_keys(header.sequence);
-        std::set<Bytes> keys(closing.begin(), closing.end());
-        for (auto const& record : transactions)
-            for (auto& key : wire::summarize(record).keys) keys.insert(std::move(key));
-        return std::vector<Bytes>(keys.begin(), keys.end());
-    });
-    return {std::move(header), std::move(contents.transactions), std::move(contents.keys), std::move(contents.values)};
-}
-// Near the network's tip, each ledger is fetched from peers as soon as a quorum validates it,
-// while the ones before it are still being fetched or verified: a ledger takes longer to fetch
-// than the network takes to close the next, so one at a time the follower would fall behind and
-// publish in bursts. Batches then commit the fetched ledgers in order, usually one at a time.
-// A fetch is of a ledger by its hash: the first trusted validations of a ledger may name a hash
-// the quorum does not follow (a dissenting validator's), and peers do not answer for a ledger
-// they lack, so such a fetch can take a minute to fail. Each runs on a thread of its own, and one
-// no longer wanted is abandoned, never waited for (its thread is joined once it ends, or when
-// the PeerAhead goes); the hash the quorum validated is fetched beside it.
-class PeerAhead {
-public:
-    PeerAhead() = default;
-    PeerAhead(PeerAhead const&) = delete;
-    PeerAhead& operator=(PeerAhead const&) = delete;
-    // Fetches still running then use the peers: they end before it does.
-    ~PeerAhead() {
-        std::vector<Worker> workers;
-        { std::lock_guard lock(mutex_); workers.swap(workers_); }
-        for (auto& worker : workers) worker.thread.join();
-    }
-    void start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
-        std::lock_guard lock(mutex_);
-        launch(peers, seq, hash, std::nullopt);
-    }
-    // A ledger whose header is already known (and checked): its contents only.
-    std::shared_future<PeerLedger> start(PeerLedgers& peers, Header const& header) {
-        std::lock_guard lock(mutex_);
-        return launch(peers, header.sequence, header.hash, header);
-    }
-    // `seq` by the hash a quorum validated, the fetches started on any other abandoned.
-    void settle(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
-        std::lock_guard lock(mutex_);
-        std::erase_if(fetching_[seq], [&](auto const& fetch) { return fetch.first != hash; });
-        launch(peers, seq, hash, std::nullopt);
-    }
-    bool started(std::uint32_t seq) {
-        std::lock_guard lock(mutex_);
-        auto it = fetching_.find(seq);
-        return it != fetching_.end() && !it->second.empty();
-    }
-    bool started(std::uint32_t seq, std::string const& hash) { std::lock_guard lock(mutex_); return find(seq, hash) != nullptr; }
-    std::optional<std::shared_future<PeerLedger>> get(std::uint32_t seq, std::string const& hash) {
-        std::lock_guard lock(mutex_);
-        auto found = find(seq, hash);
-        return found ? std::optional(*found) : std::nullopt;
-    }
-    // The last of the ledgers after `first` (whose hash is `hash`) up to `limit` already fetched
-    // as a chain from it, each the fetch whose header names the one before as its parent, and
-    // that last one's hash. Only ledgers fetched join: `first` is the batch's to wait for.
-    std::pair<std::uint32_t, std::string> ready_through(std::uint32_t first, std::string hash, std::uint32_t limit) {
-        std::lock_guard lock(mutex_);
-        auto last = first;
-        for (auto seq = first + 1; seq <= limit; ++seq) {
-            auto it = fetching_.find(seq);
-            if (it == fetching_.end()) break;
-            std::optional<std::string> child;
-            for (auto const& [candidate, fetch] : it->second) {
-                if (fetch.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
-                try { if (fetch.get().header.parent_hash == hash) { child = candidate; break; } }
-                catch (std::exception const&) {}  // a fetch that failed: started again later
-            }
-            if (!child) break;
-            last = seq; hash = std::move(*child);
-        }
-        return {last, hash};
-    }
-    // Fetches no longer needed (committed), or all of them after a failed batch: started again.
-    void forget_through(std::uint32_t seq) {
-        std::lock_guard lock(mutex_);
-        fetching_.erase(fetching_.begin(), fetching_.upper_bound(seq));
-        reap();
-    }
-    void clear() { forget_through(std::numeric_limits<std::uint32_t>::max()); }
-private:
-    struct Worker { std::thread thread; std::shared_ptr<std::atomic<bool>> done; };
-    std::shared_future<PeerLedger> const* find(std::uint32_t seq, std::string const& hash) const {
-        auto it = fetching_.find(seq);
-        if (it == fetching_.end()) return nullptr;
-        auto fetch = it->second.find(hash);
-        return fetch == it->second.end() ? nullptr : &fetch->second;
-    }
-    // Under the lock. Its result goes through a promise, so dropping the future never waits.
-    // A fetch of the ledger already started is shared, unless it has failed: then it is started
-    // again (the batch waiting on it would otherwise fail with it, and every batch after).
-    std::shared_future<PeerLedger> launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known) {
-        reap();
-        auto& fetches = fetching_[seq];
-        if (auto found = fetches.find(hash); found != fetches.end()) {
-            if (!failed(found->second)) return found->second;
-            fetches.erase(found);
-        }
-        auto promise = std::make_shared<std::promise<PeerLedger>>();
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread thread([&peers, seq, hash, known = std::move(known), promise, done] {
-            try {
-                auto header = known ? *known : peers.header(from_hex(hash), seq);  // checked: it hashes to `hash`
-                if (header.sequence != seq) throw Error("Validated ledger hash names another sequence");
-                promise->set_value(fetch_peer_ledger(peers, std::move(header)));
-            } catch (...) { promise->set_exception(std::current_exception()); }
-            *done = true;
-        });
-        auto future = promise->get_future().share();
-        fetches.emplace(hash, future);
-        workers_.push_back({std::move(thread), std::move(done)});
-        return future;
-    }
-    static bool failed(std::shared_future<PeerLedger> const& fetch) {
-        if (fetch.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-        try { fetch.get(); return false; } catch (...) { return true; }
-    }
-    // Joins the threads of fetches that have ended (taken or abandoned).
-    void reap() {
-        for (auto it = workers_.begin(); it != workers_.end();) {
-            if (!*it->done) { ++it; continue; }
-            it->thread.join();
-            it = workers_.erase(it);
-        }
-    }
-    std::mutex mutex_;
-    std::map<std::uint32_t, std::map<std::string, std::shared_future<PeerLedger>>> fetching_;  // seq -> hash -> fetch
-    std::vector<Worker> workers_;
-};
 // Ledgers come from the source node (JSON-RPC or gRPC), from peers, or from a verified piece
 // publication (`restore --to spool`: its snapshot and the ledgers after it).
 // `records` supplies whole ledger records in order instead (an existing spool's).
@@ -2528,8 +2389,9 @@ Json publish_archive(PublishOptions const& options) {
                 try {
                     // A ledger is fetched from its first trusted validations (or two peers
                     // announcing it), ahead of the quorum that lets it be committed. Should the
-                    // leading hash change, or the quorum validate another, that one is fetched
-                    // too; once a quorum has validated the ledger, only its hash is kept.
+                    // leading hash change, that one is fetched instead, within PeerAhead's bounds
+                    // (announcements are unsigned); the quorum's hash is fetched whatever they
+                    // are, and once a quorum has validated the ledger, only its hash is kept.
                     auto newest = watcher->newest();
                     auto from = ahead_from.load();
                     auto top = std::max(newest.value_or(0), watcher->newest_seen().value_or(0));
