@@ -2404,11 +2404,12 @@ Json publish_archive(PublishOptions const& options) {
                                 ahead->settle(*peers, seq, *hash);
                                 continue;
                             }
+                            auto source = PeerAhead::Source::validated;
                             auto hash = watcher->early_hash(seq);
                             if (!hash)
-                                if (auto heard = peers->announced(seq)) hash = to_hex(*heard);
+                                if (auto heard = peers->announced(seq)) { hash = to_hex(*heard); source = PeerAhead::Source::announced; }
                             if (!hash) break;
-                            ahead->start(*peers, seq, *hash);
+                            ahead->start(*peers, seq, *hash, source);
                         }
                 } catch (std::exception const&) {}  // the batch fetches what this could not
                 // Until the next validation counted (peers' announcements are looked at every 100 ms).

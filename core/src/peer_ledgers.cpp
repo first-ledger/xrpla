@@ -875,44 +875,55 @@ PeerLedger fetch_peer_ledger(PeerLedgers& peers, Header header, PeerLedgers::Fet
     return {std::move(header), std::move(contents.transactions), std::move(contents.keys), std::move(contents.values)};
 }
 
+void PeerAhead::Task::raise(Source to) {
+    if (to <= source) return;
+    source = to;
+    fetch.speculative = false;  // only announcements' requests are held to the speculative share
+}
 PeerAhead::~PeerAhead() {
     std::vector<Worker> workers;
     { std::lock_guard lock(mutex_); workers.swap(workers_); }
-    for (auto& worker : workers) worker.fetch->cancelled = true;
+    for (auto& worker : workers) worker.task->fetch.cancelled = true;
     for (auto& worker : workers) worker.thread.join();
 }
-bool PeerAhead::start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
+bool PeerAhead::start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, Source source) {
+    if (source == Source::quorum) throw Error("A quorum's hash is settled, not speculated on");
     std::lock_guard lock(mutex_);
     reap();
     auto& fetches = fetching_[seq];
-    if (auto found = fetches.find(hash); found != fetches.end() && !failed(found->second.future)) return true;
-    // Once a quorum stands behind a fetch of the ledger, what peers announce adds nothing.
-    for (auto const& [other, entry] : fetches) if (!entry.fetch->speculative) return false;
+    if (auto found = fetches.find(hash); found != fetches.end() && !failed(found->second.future)) {
+        found->second.task->raise(source);
+        return true;
+    }
+    // A fetch of higher rank (a quorum's; a trusted validation's over announcements) stands.
+    for (auto const& [other, entry] : fetches) if (entry.task->source > source) return false;
     // One hash per ledger: the one before (another hash, or this one failed) is cancelled. Two
     // peers can announce a new hash every round; without this each would be one more thread
     // waiting for peers to send a ledger that does not exist, holding request slots meanwhile.
-    for (auto& [other, entry] : fetches) entry.fetch->cancelled = true;
+    for (auto& [other, entry] : fetches) entry.task->fetch.cancelled = true;
     fetches.clear();
-    if (hashes_[seq] >= speculative_hashes) return false;  // the quorum's hash comes by settle
+    bool validated = source == Source::validated;
+    auto& hashes = validated ? hashes_[seq].second : hashes_[seq].first;
+    if (hashes >= (validated ? validated_hashes : announced_hashes)) return false;  // the quorum's hash comes by settle
     std::size_t speculating = 0;
-    for (auto const& worker : workers_) if (!*worker.done && worker.fetch->speculative) ++speculating;
-    if (speculating >= speculative_workers) return false;
-    ++hashes_[seq];
-    launch(peers, seq, hash, std::nullopt, true);
+    for (auto const& worker : workers_) if (!worker.task->done && worker.task->source == source) ++speculating;
+    if (speculating >= (validated ? validated_workers : announced_workers)) return false;
+    ++hashes;
+    launch(peers, seq, hash, std::nullopt, source);
     return true;
 }
 std::shared_future<PeerLedger> PeerAhead::start(PeerLedgers& peers, Header const& header) {
     std::lock_guard lock(mutex_);
-    return launch(peers, header.sequence, header.hash, header, false);
+    return launch(peers, header.sequence, header.hash, header, Source::quorum);
 }
 void PeerAhead::settle(PeerLedgers& peers, std::uint32_t seq, std::string const& hash) {
     std::lock_guard lock(mutex_);
     std::erase_if(fetching_[seq], [&](auto& fetch) {
         if (fetch.first == hash) return false;
-        fetch.second.fetch->cancelled = true;
+        fetch.second.task->fetch.cancelled = true;
         return true;
     });
-    launch(peers, seq, hash, std::nullopt, false);
+    launch(peers, seq, hash, std::nullopt, Source::quorum);
 }
 bool PeerAhead::started(std::uint32_t seq) {
     std::lock_guard lock(mutex_);
@@ -945,16 +956,20 @@ std::pair<std::uint32_t, std::string> PeerAhead::ready_through(std::uint32_t fir
 void PeerAhead::forget_through(std::uint32_t seq) {
     std::lock_guard lock(mutex_);
     for (auto it = fetching_.begin(); it != fetching_.upper_bound(seq); it = fetching_.erase(it))
-        for (auto& [hash, entry] : it->second) entry.fetch->cancelled = true;
+        for (auto& [hash, entry] : it->second) entry.task->fetch.cancelled = true;
     hashes_.erase(hashes_.begin(), hashes_.upper_bound(seq));
     reap();
 }
-std::pair<std::size_t, std::size_t> PeerAhead::running() {
+PeerAhead::Running PeerAhead::running() {
     std::lock_guard lock(mutex_);
     reap();
-    std::size_t speculative = 0;
-    for (auto const& worker : workers_) if (worker.fetch->speculative) ++speculative;
-    return {workers_.size(), speculative};
+    Running running;
+    running.all = workers_.size();
+    for (auto const& worker : workers_) {
+        if (worker.task->source == Source::announced) ++running.announced;
+        else if (worker.task->source == Source::validated) ++running.validated;
+    }
+    return running;
 }
 PeerAhead::Entry const* PeerAhead::find(std::uint32_t seq, std::string const& hash) const {
     auto it = fetching_.find(seq);
@@ -965,33 +980,33 @@ PeerAhead::Entry const* PeerAhead::find(std::uint32_t seq, std::string const& ha
 // Under the lock. Its result goes through a promise, so dropping the future never waits.
 // A fetch of the ledger already started is shared, unless it has failed: then it is started
 // again (the batch waiting on it would otherwise fail with it, and every batch after). One
-// started speculatively and now wanted by a quorum is no longer speculative: no announcement
-// can cancel it, and its requests are no longer held to the speculative share.
-std::shared_future<PeerLedger> PeerAhead::launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known, bool speculative) {
+// started speculatively and now wanted by a higher rank takes that rank: nothing of a lower
+// one can cancel it, and its requests are no longer held to the speculative share.
+std::shared_future<PeerLedger> PeerAhead::launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known, Source source) {
     reap();
     auto& fetches = fetching_[seq];
     if (auto found = fetches.find(hash); found != fetches.end()) {
         if (!failed(found->second.future)) {
-            if (!speculative) found->second.fetch->speculative = false;
+            found->second.task->raise(source);
             return found->second.future;
         }
         fetches.erase(found);
     }
     auto promise = std::make_shared<std::promise<PeerLedger>>();
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    auto fetch = std::make_shared<PeerLedgers::Fetch>();
-    fetch->speculative = speculative;
-    std::thread thread([&peers, seq, hash, known = std::move(known), promise, done, fetch] {
+    auto task = std::make_shared<Task>();
+    task->source = source;
+    task->fetch.speculative = source == Source::announced;
+    std::thread thread([&peers, seq, hash, known = std::move(known), promise, task] {
         try {
-            auto header = known ? *known : peers.header(from_hex(hash), seq, fetch.get());  // checked: it hashes to `hash`
+            auto header = known ? *known : peers.header(from_hex(hash), seq, &task->fetch);  // checked: it hashes to `hash`
             if (header.sequence != seq) throw Error("Validated ledger hash names another sequence");
-            promise->set_value(fetch_peer_ledger(peers, std::move(header), fetch.get()));
+            promise->set_value(fetch_peer_ledger(peers, std::move(header), &task->fetch));
         } catch (...) { promise->set_exception(std::current_exception()); }
-        *done = true;
+        task->done = true;
     });
     auto future = promise->get_future().share();
-    fetches.emplace(hash, Entry{future, fetch});
-    workers_.push_back({std::move(thread), std::move(done), std::move(fetch)});
+    fetches.emplace(hash, Entry{future, task});
+    workers_.push_back({std::move(thread), std::move(task)});
     return future;
 }
 bool PeerAhead::failed(std::shared_future<PeerLedger> const& fetch) {
@@ -1001,7 +1016,7 @@ bool PeerAhead::failed(std::shared_future<PeerLedger> const& fetch) {
 // Joins the threads of fetches that have ended (taken, abandoned or cancelled).
 void PeerAhead::reap() {
     for (auto it = workers_.begin(); it != workers_.end();) {
-        if (!*it->done) { ++it; continue; }
+        if (!it->task->done) { ++it; continue; }
         it->thread.join();
         it = workers_.erase(it);
     }

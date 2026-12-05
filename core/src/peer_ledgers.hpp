@@ -53,8 +53,8 @@ public:
     ~PeerLedgers();
     // What a fetch's requests are told by whoever started it, read as they go. Cancelled: they
     // stop waiting (for a peer to take them, or for a reply) within 100 ms, give back their
-    // slots, and the call throws. Speculative (a ledger no quorum validated yet, its hash from
-    // unsigned announcements): its requests take at most half of what is allowed out at once,
+    // slots, and the call throws. Speculative (a ledger no quorum validated yet, its hash only
+    // from unsigned announcements): its requests take at most half of what is allowed out at once,
     // to each peer and to all, and of each peer's charge budget, so a fetch a quorum stands
     // behind always finds room however many speculative ones peers make this node start.
     struct Fetch { std::atomic<bool> cancelled{false}, speculative{false}; };
@@ -111,24 +111,32 @@ PeerLedger fetch_peer_ledger(PeerLedgers& peers, Header header, PeerLedgers::Fet
 // no longer wanted is cancelled, never waited for: its requests give back their slots and its
 // thread ends within moments (joined once it has, or when the PeerAhead goes); the hash the
 // quorum validated is fetched beside it.
-// Fetches started before a quorum (start by hash: from the first trusted validations, or from
-// peers' unsigned announcements, which any two peers can make up and change at will) are
-// speculative and bounded: one per ledger (a new hash cancels the one before), a few hashes per
-// ledger, a few at once, and their requests kept to their share of the peers (PeerLedgers::Fetch).
+// Fetches started before a quorum (start by hash) are speculative and bounded: one per ledger
+// (a new hash cancels the one before), a few hashes per ledger and a few at once, each by where
+// its hash came from. Peers' announcements are unsigned (any two peers can make them up and
+// change them at will): their fetches have their own budget, and their requests are kept to
+// their share of the peers (PeerLedgers::Fetch). The first trusted validations are signed by
+// validators on the list: theirs is a budget of its own, which announcements cannot use up, and
+// such a fetch outranks one from announcements (it cancels it, and is never cancelled by one).
 // Fetches a quorum stands behind (settle, start by header) are never bounded here: capping them
-// would hand the stall to whoever makes up announcements.
+// would hand the stall to whoever makes up announcements. Once a ledger has one, nothing is
+// speculated on it.
 class PeerAhead {
 public:
-    static constexpr std::size_t speculative_workers = 8;  // threads, cancelled ones still ending included
-    static constexpr unsigned speculative_hashes = 4;      // per ledger, until it is committed or the PeerAhead cleared
+    enum class Source { announced, validated, quorum };  // in rank order
+    // Threads (cancelled ones still ending included), and hashes per ledger until it is
+    // committed or the PeerAhead cleared, of each speculative source.
+    static constexpr std::size_t announced_workers = 8, validated_workers = 4;
+    static constexpr unsigned announced_hashes = 4, validated_hashes = 3;
     PeerAhead() = default;
     PeerAhead(PeerAhead const&) = delete;
     PeerAhead& operator=(PeerAhead const&) = delete;
     // Fetches still running then use the peers: they are cancelled and end before it does.
     ~PeerAhead();
-    // Speculative, `hash` for `seq` before a quorum validated it: false when it is not (or no
-    // longer) being fetched, as the bounds above refuse it.
-    bool start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash);
+    // Speculative, `hash` for `seq` before a quorum validated it, as `source` (announced or
+    // validated) names it: false when it is not (or no longer) being fetched, as the bounds
+    // above or a fetch of higher rank refuse it.
+    bool start(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, Source source);
     // A ledger whose header is already known (and checked): its contents only.
     std::shared_future<PeerLedger> start(PeerLedgers& peers, Header const& header);
     // `seq` by the hash a quorum validated, the fetches started on any other cancelled.
@@ -144,18 +152,22 @@ public:
     // started again when wanted.
     void forget_through(std::uint32_t seq);
     void clear() { forget_through(std::numeric_limits<std::uint32_t>::max()); }
-    // Threads not yet ended, and of them the speculative ones.
-    std::pair<std::size_t, std::size_t> running();
+    // Threads not yet ended: all, and those of each speculative source.
+    struct Running { std::size_t all = 0, announced = 0, validated = 0; };
+    Running running();
 private:
-    struct Entry { std::shared_future<PeerLedger> future; std::shared_ptr<PeerLedgers::Fetch> fetch; };
-    struct Worker { std::thread thread; std::shared_ptr<std::atomic<bool>> done; std::shared_ptr<PeerLedgers::Fetch> fetch; };
+    // A fetch: what its requests are told, and the source it now stands for (raised, never
+    // lowered, when a higher-ranked one wants the same hash).
+    struct Task { PeerLedgers::Fetch fetch; std::atomic<Source> source{Source::quorum}; std::atomic<bool> done{false}; void raise(Source to); };
+    struct Entry { std::shared_future<PeerLedger> future; std::shared_ptr<Task> task; };
+    struct Worker { std::thread thread; std::shared_ptr<Task> task; };
     Entry const* find(std::uint32_t seq, std::string const& hash) const;
-    std::shared_future<PeerLedger> launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known, bool speculative);
+    std::shared_future<PeerLedger> launch(PeerLedgers& peers, std::uint32_t seq, std::string const& hash, std::optional<Header> known, Source source);
     static bool failed(std::shared_future<PeerLedger> const& fetch);
     void reap();
     std::mutex mutex_;
     std::map<std::uint32_t, std::map<std::string, Entry>> fetching_;  // seq -> hash -> fetch
-    std::map<std::uint32_t, unsigned> hashes_;                       // seq -> speculative fetches started
+    std::map<std::uint32_t, std::pair<unsigned, unsigned>> hashes_;   // seq -> fetches started from announcements, from validations
     std::vector<Worker> workers_;
 };
 }
