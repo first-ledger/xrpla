@@ -15,7 +15,7 @@ history from peers. If you only need to *serve* history over the API, a
 | | Needed |
 |---|---|
 | XRPLA | installed ([Install XRPLA](install.md)); Linux x86-64, glibc 2.31 or later |
-| xrpld | a 3.4.x xrpld to run on the result (the restore writes with libxrpl 3.4.1's own backends). Stop it while the restore writes. |
+| xrpld | a 3.5.x or 3.4.x xrpld to run on the result (the restore writes with libxrpl 3.5.0's own backends; 3.5 kept 3.4's database formats). Stop it while the restore writes. |
 | Disk | xrpld-sized: about 40 TB or more for mainnet's full history (see below), on NVMe, plus temporary space of about one-tenth of the node store while the NuDB key file is built (about 4 TB for a 40 TB database) |
 | Memory | the restore keeps the ledger state as hashes in memory, about 4 GB per restore job for today's mainnet state; parallel jobs (`--jobs`) need that each |
 | Publication | one from the [approved list](../reference/publications.md) installed with XRPLA (`xrpla publications` lists them: `xrpla-mainnet` for mainnet), or another publication's base URL, `<PUBLICATION_URL>`, and publisher key, `<PUBLISHER_KEY>` |

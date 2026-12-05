@@ -243,7 +243,7 @@ TEST(Validators, TheNegativeUnlFiltersValidationsAndLowersTheQuorum) {
     for (auto const& v : all) {
         if (quorum.count(hash) + 1 >= list.quorum()) break;
         ::xrpl::SerialIter it(v.data(), v.size());
-        ::xrpl::STValidation validation(it, [](::xrpl::PublicKey const& key) { return ::xrpl::calcNodeID(key); }, {true, true});
+        ::xrpl::STValidation validation(it, [](::xrpl::PublicKey const& key) { return ::xrpl::calcNodeID(key); }, {true});
         auto signer = validation.getSignerPublic();
         auto master = master_of.find(Bytes(reinterpret_cast<char const*>(signer.data()), signer.size()));
         if (quorum.add(v) && master != master_of.end()) signed_it.insert(master->second);

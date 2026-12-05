@@ -98,9 +98,12 @@ Json accounts(Context const& ctx, std::string const& method) {
     auto const& p = ctx.params;
     static std::set<std::string> const methods{"account_info", "gateway_balances"};
     if (!methods.contains(method)) fail(r::RpcUnknownCommand);
-    // As xrpld 3.4.0: `account`, else `ident`; missing both names `account`. gateway_balances
-    // also refuses an `ident` that is not a string when `account` is given.
+    // As xrpld 3.4.0 (and 3.5.0): `account`, else `ident`; missing both names `account`.
+    // gateway_balances also refuses an `ident` that is not a string when `account` is given, after
+    // a non-string `account`. (account_info's checks before the ledger are check_account_field's;
+    // since 3.5.0 an invalid ledger selector is reported before them.)
     if (!p.contains("account") && !p.contains("ident")) fail(r::RpcInvalidParams, "Missing field 'account'.");
+    if (method == "gateway_balances" && p.contains("account") && !p.at("account").is_string()) fail(r::RpcInvalidParams, "Invalid field 'account'.");
     if (method == "gateway_balances" && p.contains("account") && p.contains("ident") && !p.at("ident").is_string())
         fail(r::RpcInvalidParams, "Invalid field 'ident'.");
     auto address = text(p, p.contains("account") ? "account" : "ident");

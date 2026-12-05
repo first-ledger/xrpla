@@ -395,32 +395,37 @@ bool ledger_lookup(std::string const& method) {
 // ledgerFromRequest), also as xrpld does there: at most one of `ledger`, `ledger_hash` and
 // `ledger_index`, and the deprecated `ledger` read as a hash (64 characters) or an index.
 // account_tx and nft_history read their ledgers themselves and take no `ledger`.
-// The account field checks xrpld 3.4.1's account handlers make before they look up the ledger
-// (so a missing or non-string account is refused even when the ledger is not held):
-// account_info and account_currencies take `account` or else `ident`; account_nfts also
-// refuses a malformed address before the lookup. gateway_balances and account_tx check theirs
-// after it, as xrpld does.
+// The account field checks xrpld's account handlers make before they look up the ledger (so a
+// missing or non-string account is refused even when the ledger is not held): account_info
+// takes `account` or else `ident` (in 3.5.0 after the ledger's form, rpc-spec's field order);
+// account_objects needs `account`. The five owner methods spec-based in 3.5.0 (account_lines,
+// account_offers, account_channels, account_currencies, account_nfts) are checked by
+// check_owner (rpc_owner.cpp); gateway_balances and account_tx check theirs after the lookup,
+// as xrpld does.
 void check_account_field(std::string const& method, Json const& p) {
-    static std::set<std::string> const by_account{"account_channels", "account_lines", "account_offers", "account_objects", "account_nfts"};
     auto string_field = [&](char const* field) {
         if (!p.at(field).is_string()) fail(r::RpcInvalidParams, std::string("Invalid field '") + field + "'.");
     };
-    if (method == "account_info" || method == "account_currencies") {
+    if (method == "account_info") {
         if (p.contains("account")) string_field("account");
         else if (p.contains("ident")) string_field("ident");
         else fail(r::RpcInvalidParams, "Missing field 'account'.");
-    } else if (by_account.contains(method)) {
+    } else if (method == "account_objects") {
         if (!p.contains("account")) fail(r::RpcInvalidParams, "Missing field 'account'.");
         string_field("account");
-        if (method == "account_nfts" && !r::parseBase58<r::AccountID>(p.at("account").get<std::string>())) fail(r::RpcActMalformed);
     }
 }
-// The ledger a request names, as xrpld 3.4.1's ledgerFromRequest reads it (RPCLedgerHelpers.cpp):
+// The ledger a request names, as xrpld's ledgerFromRequest reads it (RPCLedgerHelpers.cpp; in
+// 3.5.0 its spec-based handlers read it through rpc-spec's xrpldLedgerFromRequest, the same rules):
 // `ledger` (deprecated: a 64-character string is a hash, anything else an index), `ledger_hash`
 // or `ledger_index`, at most one of them; an index a string or an integer, read as its text
-// ("validated", "closed", "current" or empty, or a number, a leading '+' allowed).
-Header select(History const& store, Json const& params, Json const& range, bool lookup) {
-    std::uint32_t seq = range.at("last");
+// ("validated", "closed", "current" or empty, or a number, a leading '+' allowed). Read in two
+// steps, the request's form (`choose`) and then the ledger itself (`held_header`): xrpld 3.5.0's
+// spec-based handlers check their own fields between them (handle()).
+struct Choice { std::uint32_t seq; bool current = false; };
+Choice choose(History const& store, Json const& params, Json const& range, bool lookup) {
+    Choice choice{range.at("last").get<std::uint32_t>()};
+    auto& seq = choice.seq;
     auto by_hash = [&](Json const& value, std::string const& field) {
         auto bad = [&] { fail(r::RpcInvalidParams, "Invalid field '" + field + "', not hex string."); };
         if (!value.is_string()) bad();
@@ -432,7 +437,7 @@ Header select(History const& store, Json const& params, Json const& range, bool 
         auto bad = [&] { fail(r::RpcInvalidParams, "Invalid field '" + field + "', not string or number."); };
         if (!value.is_string() && !value.is_number_integer()) bad();
         auto text = value.is_string() ? value.get<std::string>() : value.dump();
-        if (text.empty() || text == "current") fail(r::RpcLgrNotFound, "Current ledger is unavailable.");
+        if (text.empty() || text == "current") { choice.current = true; return; }
         if (text == "validated" || text == "closed") return;
         auto digits = std::string_view(text).substr(text.front() == '+' ? 1 : 0);
         auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), seq);
@@ -449,14 +454,29 @@ Header select(History const& store, Json const& params, Json const& range, bool 
         else by_index(value, "ledger");
     } else if (params.contains("ledger_hash")) by_hash(params.at("ledger_hash"), "ledger_hash");
     else if (params.contains("ledger_index")) by_index(params.at("ledger_index"), "ledger_index");
+    return choice;
+}
+Header held_header(History const& store, Choice const& choice, Json const& range) {
+    if (choice.current) fail(r::RpcLgrNotFound, "Current ledger is unavailable.");
+    auto seq = choice.seq;
     if (seq < range.at("first").get<std::uint32_t>() || seq > range.at("last").get<std::uint32_t>()) fail(r::RpcLgrNotFound, "ledgerNotFound");
     auto bytes = store.header(seq); if (bytes.empty()) fail(r::RpcLgrNotFound, "ledgerNotFound");
     return decode_header(bytes);
+}
+Header select(History const& store, Json const& params, Json const& range, bool lookup) {
+    return held_header(store, choose(store, params, range, lookup), range);
 }
 // The tx answer for a transaction xrpld lists (`listed`, its decoded form) in ledger `header`.
 Json tx_response(Stored const& s, Json listed, Header const& header, bool binary, unsigned version, bool ledger_view) {
     auto h = r::deserializeHeader({header.raw.data(), header.raw.size()});
     auto decoded = expanded(s, std::move(listed), header, version);
+    // rippled reports the compact transaction ID (XLS-37) with every tx response, on this
+    // server's network. Since xrpld 3.5.0 an expanded transaction of a ledger listing has one
+    // too (LedgerToJson's fillJsonTx): on the transaction's own NetworkID if it has one, and
+    // none without a TransactionIndex.
+    std::string compact;
+    if (!ledger_view) compact = ctid(header.sequence, decoded.at("meta").at("TransactionIndex"), true);
+    else if (decoded.at("meta").contains("TransactionIndex")) compact = ctid(header.sequence, decoded.at("meta").at("TransactionIndex"), false, decoded.at("tx"));
     auto hash = upper(s.binary.at("hash").get<std::string>());
     Json result;
     if (binary) result = {{version == 1 ? "tx" : "tx_blob", upper(s.binary.at("tx_blob"))}, {version == 1 ? "meta" : "meta_blob", upper(s.binary.at("meta"))}, {"hash", hash}};
@@ -468,11 +488,21 @@ Json tx_response(Stored const& s, Json listed, Header const& header, bool binary
             {"ledger_hash", upper(header.hash)}, {"close_time_iso", r::toStringIso(h.closeTime)}};
     }
     result["ledger_index"] = header.sequence; result["validated"] = true;
-    // rippled reports the compact transaction ID (XLS-37, network 0) with every tx response.
-    if (!ledger_view) if (auto compact = ctid(header.sequence, decoded.at("meta").at("TransactionIndex"), true); !compact.empty()) result["ctid"] = compact;
+    if (!compact.empty()) result["ctid"] = compact;
     if (version == 1) { result["date"] = h.closeTime.time_since_epoch().count(); result["inLedger"] = header.sequence; }
     else { result["ledger_hash"] = upper(header.hash); result["close_time_iso"] = r::toStringIso(h.closeTime); }
     return result;
+}
+// The ctid of a ledger listing's expanded binary transaction (xrpld 3.5.0's fillJsonTx, as
+// tx_response's for a listing), read from its bytes: one xrpld reads (xrpld_reads).
+std::string listed_ctid(TransactionRecord const& record, std::uint32_t sequence) {
+    r::SerialIter tx_bytes(record.transaction.data(), record.transaction.size());
+    r::STTx tx(tx_bytes);
+    r::SerialIter meta_bytes(record.metadata.data(), record.metadata.size());
+    r::STObject meta(meta_bytes, r::sfMetadata);
+    if (!meta.isFieldPresent(r::sfTransactionIndex)) return {};
+    Json network = tx.isFieldPresent(r::sfNetworkID) ? Json{{"NetworkID", tx.getFieldU32(r::sfNetworkID)}} : Json(nullptr);
+    return ctid(sequence, meta.getFieldU32(r::sfTransactionIndex), false, network);
 }
 // A value as xrpld's json::Value::asUInt reads it: nothing where that throws (a negative number,
 // a string not a number, an object).
@@ -510,10 +540,10 @@ std::optional<Bytes> transaction_at(History const& store, Json const& range, std
     }
     return std::nullopt;
 }
-// xrpld 3.4.1's tx (Tx.cpp doTxJson): by `transaction` (a hash; anything else is notImpl) or by
-// `ctid` (XLS-37, on this server's network), not both; `min_ledger` and `max_ledger` (at most 1000
-// apart) make a transaction not found say whether every ledger between was searched: xrpld's
-// count of the distinct ledgers its Transactions table has rows of there.
+// xrpld's tx (Tx.cpp doTxJson; 3.4.1, unchanged in 3.5.0): by `transaction` (a hash; anything
+// else is notImpl) or by `ctid` (XLS-37, on this server's network), not both; `min_ledger` and
+// `max_ledger` (at most 1000 apart) make a transaction not found say whether every ledger between
+// was searched: xrpld's count of the distinct ledgers its Transactions table has rows of there.
 Json tx_method(History const& store, Json const& p, Json const& range, unsigned version) {
     if (p.contains("transaction") && p.contains("ctid")) fail(r::RpcInvalidParams);
     std::optional<Bytes> id;
@@ -728,7 +758,8 @@ bool uint_convertible(Json const& value) {
     if (value.is_number_float()) { auto d = value.get<double>(); return d >= 0 && d <= UINT32_MAX && std::floor(d) == d; }
     return false;
 }
-// xrpld 3.4.1's account_tx (AccountTx.cpp, with Node.cpp's accountTxPage), for a public caller:
+// xrpld's account_tx (AccountTx.cpp, with Node.cpp's accountTxPage; 3.4.1, unchanged in 3.5.0),
+// for a public caller:
 // - in API v2, `binary` and `forward` must be booleans (v1 reads any value as asBool); the limit is
 //   readLimitField's (10-400, default 200), of which a JSON page reads at most 200 rows
 //   (SQLiteDatabase's page length; a binary one 500), while `limit` answers as asked;
@@ -908,15 +939,28 @@ Json handle(History const& store, std::string const& method, Json const& p) {
     if (method == "ledger_index") return ledger_index(store, p, range);
     if (method == "ledger_entry") check_ledger_entry(p);
     if (method == "noripple_check") check_noripple(p, version);
+    // xrpld 3.5.0's spec-based handlers (rpc-spec: ledger, account_info, account_lines,
+    // account_offers, account_channels, account_currencies, account_nfts) read the ledger named
+    // first, its form only (ledgerSelector, the first field of each spec: at most one of
+    // `ledger`, `ledger_hash`, `ledger_index`, each of its type and form), then their own
+    // fields in the spec's order, and only then look the ledger up (held, refused, and
+    // "current" or empty, which this server does not have). xrpld 3.4.1 checked the fields first.
+    static std::set<std::string> const spec_based{"ledger", "account_info", "account_lines", "account_offers", "account_channels",
+                                                  "account_currencies", "account_nfts"};
+    static std::set<std::string> const owner_specs{"account_lines", "account_offers", "account_channels", "account_currencies", "account_nfts"};
+    std::optional<Choice> choice;
+    if (spec_based.contains(method)) choice = choose(store, p, range, true);
     check_more(method, p);
+    if (owner_specs.contains(method)) check_owner(method, p);
     check_account_field(method, p);
-    // xrpld 3.4.1's LedgerHandler::check: its seven flags booleans if given, before the ledger
-    // is looked up, refused with plain invalidParams.
+    // The ledger method's seven flags, booleans if given (in API v1 type<bool>, in v2
+    // jsonBoolStrict: plain invalidParams either way).
     if (method == "ledger")
-        for (auto flag : {"full", "transactions", "accounts", "expand", "binary", "owner_funds", "queue"})
+        for (auto flag : {"full", "accounts", "owner_funds", "queue", "transactions", "expand", "binary"})
             if (p.contains(flag) && !p.at(flag).is_boolean()) fail(r::RpcInvalidParams);
     auto own_ledger = method == "account_tx" || method == "nft_history" || method == "ledger_closed";
-    auto h = own_ledger ? decode_header(store.header(range.at("last"))) : select(store, p, range, ledger_lookup(method));
+    auto h = own_ledger ? decode_header(store.header(range.at("last")))
+                        : held_header(store, choice ? *choice : choose(store, p, range, ledger_lookup(method)), range);
     if (!own_ledger && held_as_xrpld(method) && refused_ledger(store, h.sequence)) fail(r::RpcLgrNotFound, "ledgerNotFound");
     Context context{store, p, h, version};
     auto result = context.base();
@@ -986,7 +1030,16 @@ Json handle(History const& store, std::string const& method, Json const& p) {
                     try { books.insert(book_key(data.at("TakerGets"), data.at("TakerPays"), current.value("DomainID", ""))); }
                     catch (std::exception const&) {}
                 }
-            events.push_back({{"event", event}, {"accounts", affected}, {"books", books}});
+            // The MPT issuances it concerns, for mpt_issuances subscribers: xrpld 3.5.0's
+            // pubMPTTransaction reads them from the metadata (TxMeta::getAffectedMPTs), whatever
+            // the transaction's result.
+            Json mpts = Json::array();
+            {
+                auto const& meta_bytes = s->record.metadata;
+                r::TxMeta native(r::uint256::fromVoid(index.hash.data()), h.sequence, r::Blob(meta_bytes.begin(), meta_bytes.end()));
+                for (auto const& id : native.getAffectedMPTs()) mpts.push_back(r::to_string(id));
+            }
+            events.push_back({{"event", event}, {"accounts", affected}, {"books", books}, {"mpt_issuances", mpts}});
         }
         return {{"events", events}};
     }
@@ -1041,6 +1094,7 @@ Json handle(History const& store, std::string const& method, Json const& p) {
                     if (!expand) { transactions.push_back(upper(to_hex(listed_id))); continue; }
                     Json entry{{"tx_blob", upper(to_hex(tx_blob))}, {version == 1 ? "meta" : "meta_blob", upper(to_hex(meta_blob))}};
                     if (version > 1) entry["hash"] = upper(to_hex(listed_id));
+                    if (auto compact = listed_ctid(s.record, h.sequence); !compact.empty()) entry["ctid"] = compact;
                     with_owner_funds(entry, s.record);
                     transactions.push_back(entry);
                     continue;
@@ -1050,6 +1104,9 @@ Json handle(History const& store, std::string const& method, Json const& p) {
                 Json entry;
                 if (version == 1) {
                     auto tx = expanded(s, std::move(*listed), h, version); entry = std::move(tx.at("tx")); entry["metaData"] = std::move(tx.at("meta"));
+                    // xrpld 3.5.0's fillJsonTx: the ctid beside the transaction's fields.
+                    if (entry.at("metaData").contains("TransactionIndex"))
+                        if (auto compact = ctid(h.sequence, entry.at("metaData").at("TransactionIndex"), false, entry); !compact.empty()) entry["ctid"] = compact;
                 } else entry = tx_response(s, std::move(*listed), h, false, version, true);
                 with_owner_funds(entry, s.record);
                 transactions.push_back(std::move(entry));
@@ -1061,7 +1118,15 @@ Json handle(History const& store, std::string const& method, Json const& p) {
             for (auto const& patch : store.ledger_record(h.sequence).patches)
                 ledger["diff"].push_back({{"object_id", upper(to_hex(patch.key))}, {"object", patch.object.empty() || binary ? Json(upper(to_hex(patch.object))) : object_json(patch)}});
         }
-        result["ledger"] = std::move(ledger); return result;
+        result["ledger"] = std::move(ledger);
+        // The deprecated `type` (a field of the request, whatever its value) is warned of in a
+        // successful answer: xrpld 3.4.1 wrote this warning itself, 3.5.0's spec check writes
+        // the same (Deprecated's detail after WarnRpcDeprecated's message).
+        if (p.contains("type"))
+            result["warnings"] = Json::array({{{"id", static_cast<int>(r::WarnRpcFieldsDeprecated)},
+                {"message", "Some fields from your request are deprecated. Please check the documentation at "
+                            "https://xrpl.org/docs/references/http-websocket-apis/ and update your request. Field `type` is deprecated."}}});
+        return result;
     }
     if (method == "ledger_data") {
         // rippled's ledger_data: pages of `limit` visited objects (2048 binary, 256 JSON at most);
@@ -1327,7 +1392,8 @@ Json public_request(std::string const& method, Json params) {
     }
     for (auto name : {"admin_user", "admin_password", "key_type", "jsonrpc", "ripplerpc", "id", "secret", "seed", "seed_hex", "passphrase"}) params.erase(name);
     if (method == "ledger") {
-        // LedgerHandler::check's order: its seven flags booleans if given, then no whole state.
+        // As xrpld 3.5.0's ledger answers once the ledger named is read (only the current ledger,
+        // valid in form, is forwarded): its seven flags booleans if given, then no whole state.
         for (auto flag : {"full", "transactions", "accounts", "expand", "binary", "owner_funds", "queue"})
             if (params.contains(flag) && !params.at(flag).is_boolean()) rpc::fail(::xrpl::RpcInvalidParams);
         for (auto flag : {"full", "accounts"})

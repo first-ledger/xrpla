@@ -380,7 +380,6 @@ void LedgerServer::Impl::get_objects(protocol::TMGetObjectByHash const& request,
         auto* found = reply.add_objects();
         found->set_hash(object.hash());
         found->set_data(std::move(data));
-        if (object.has_nodeid()) found->set_index(object.nodeid());
         if (object.has_ledgerseq()) found->set_ledgerseq(object.ledgerseq());
     }
     // Billed as xrpld bills it: past 16 objects, misses at 8 and hits at 1, plus a size band.

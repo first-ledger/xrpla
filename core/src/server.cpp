@@ -5,7 +5,9 @@
 #include "peer.hpp"
 #include "ws_client.hpp"
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Book.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/UintTypes.h>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
@@ -23,6 +25,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -34,6 +37,7 @@
 #include <cctype>
 #include <cstring>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -48,7 +52,74 @@ namespace {
 Json error(::xrpl::ErrorCodeI code) {
     auto result = Json::parse(::xrpl::rpc::makeError(code).toStyledString()); result["status"] = "error"; return result;
 }
+Json error(::xrpl::ErrorCodeI code, std::string const& message) {
+    auto result = Json::parse(::xrpl::rpc::makeError(code, message).toStyledString()); result["status"] = "error"; return result;
+}
 struct Failure { Json value; };
+// A value as xrpld's json::Value::asBool reads it: null false, a number not zero, a string or a
+// container not empty.
+bool as_bool(Json const& value) {
+    if (value.is_boolean()) return value.get<bool>();
+    if (value.is_number_float()) return value.get<double>() != 0.0;
+    if (value.is_number_unsigned()) return value.get<std::uint64_t>() != 0;
+    if (value.is_number_integer()) return value.get<std::int64_t>() != 0;
+    if (value.is_string()) return !value.get_ref<std::string const&>().empty() && value.get_ref<std::string const&>()[0] != '\0';
+    if (value.is_array() || value.is_object()) return !value.empty();
+    return false;
+}
+// Whether an object has the member and it reads as true (xrpld's `isMember(f) && [f].asBool()`).
+bool member_true(Json const& object, char const* name) { return object.is_object() && object.contains(name) && as_bool(object.at(name)); }
+// One side of a subscribe or unsubscribe `books` entry, as xrpld 3.5.0's parseSubUnsubJson
+// (RPCHelpers.cpp) reads it, `name` being an object or null: a currency (and issuer, but for XRP)
+// or an mpt_issuance_id, not both; srcCurMalformed and srcIsrMalformed for taker_pays,
+// dstAmtMalformed and dstIsrMalformed for taker_gets.
+::xrpl::ErrorCodeI book_side(::xrpl::Asset& asset, Json const& entry, std::string const& name) {
+    auto const& side = entry.at(name);
+    bool const pays = name == "taker_pays";
+    auto const issuer_error = pays ? ::xrpl::RpcSrcIsrMalformed : ::xrpl::RpcDstIsrMalformed;
+    auto const asset_error = pays ? ::xrpl::RpcSrcCurMalformed : ::xrpl::RpcDstAmtMalformed;
+    auto has = [&](char const* field) { return side.is_object() && side.contains(field); };
+    if (has("mpt_issuance_id") && (has("currency") || has("issuer"))) return ::xrpl::RpcInvalidParams;
+    if (has("currency")) {
+        ::xrpl::Issue issue = ::xrpl::xrpIssue();
+        if (!side.at("currency").is_string() || !::xrpl::toCurrency(issue.currency, side.at("currency").get<std::string>())) return asset_error;
+        if ((has("issuer") && (!side.at("issuer").is_string() || !::xrpl::toIssuer(issue.account, side.at("issuer").get<std::string>()))) ||
+            (!issue.currency != !issue.account) || ::xrpl::noAccount() == issue.account)
+            return issuer_error;
+        asset = issue;
+    } else if (has("mpt_issuance_id")) {
+        ::xrpl::MPTID id;
+        if (!side.at("mpt_issuance_id").is_string() || !id.parseHex(side.at("mpt_issuance_id").get<std::string>())) return asset_error;
+        asset = id;
+    } else {
+        return asset_error;
+    }
+    return ::xrpl::RpcSuccess;
+}
+// An asset as book_offers and the books stream's keys (rpc::book_key) read it: whatever form the
+// request gave it in (a "0" MPT id, a hex currency code), the same book has the same key.
+Json asset_json(::xrpl::Asset const& asset) {
+    if (asset.holds<::xrpl::MPTIssue>()) return {{"mpt_issuance_id", ::xrpl::to_string(asset.get<::xrpl::MPTIssue>().getMptID())}};
+    auto const& issue = asset.get<::xrpl::Issue>();
+    Json out{{"currency", ::xrpl::to_string(issue.currency)}};
+    if (!::xrpl::isXRP(issue.currency)) out["issuer"] = ::xrpl::toBase58(issue.account);
+    return out;
+}
+std::string book_key_of(::xrpl::Book const& book) {
+    return rpc::book_key(asset_json(book.in), asset_json(book.out), book.domain ? ::xrpl::to_string(*book.domain) : std::string());
+}
+// The first 256 bytes of a request (kMaxEchoedRequestSize), cut back to the start of a UTF-8
+// character the cut would split, as xrpld 3.5.0's buffersToStringPrefix echoes a WebSocket
+// message it cannot parse (3.4.1 echoed it whole).
+std::string echoed(std::string const& text) {
+    constexpr std::size_t most = 256;
+    if (text.size() <= most) return text;
+    auto cut = most;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    return text.substr(0, cut);
+}
+// xrpld 3.5.0's largest request (rpc::tuning::kMaxRequestSize), over HTTP and WebSocket alike.
+constexpr std::size_t max_request_size = 1'000'000;
 // A request xrpld's json::Reader would not parse, with its message (getFormattedErrorMessages:
 // "* Line L, Column C\n  what\n").
 struct Unparsable : Error { using Error::Error; };
@@ -708,8 +779,9 @@ struct Server {
 };
 // A ledger's stream messages, rendered once (StreamHub) and shared by every session: the
 // ledgerClosed message, and in each API version subscribers use, each transaction's message
-// with the transactions each account and book concerns (positions in `transactions`), so a
-// session finds its own without testing every transaction against every subscription.
+// with the transactions each account, book and MPT issuance concerns (positions in
+// `transactions`), so a session finds its own without testing every transaction against every
+// subscription.
 struct Rendered {
     std::uint32_t sequence = 0;
     std::shared_ptr<std::string const> closed;
@@ -718,6 +790,7 @@ struct Rendered {
         std::vector<std::shared_ptr<std::string const>> transactions;
         std::unordered_map<::xrpl::AccountID, std::vector<std::uint32_t>> accounts;
         std::unordered_map<std::string, std::vector<std::uint32_t>> books;
+        std::map<::xrpl::MPTID, std::vector<std::uint32_t>> mpts;  // MPTID has no std::hash
     };
     std::array<Version, 2> versions;  // by API version; the hub adds one a subscriber comes to need
 };
@@ -757,14 +830,22 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     unsigned in_flight = 0;
     bool reading = false, changing = false;
     std::deque<Json> changes;
-    // Streams: ledger, transactions and accounts (rippled's subscribe), in the API version of the
-    // subscribe request. A ledger's ledgerClosed message comes before its transactions.
+    // Streams: ledger, transactions, accounts, books and MPT issuances (rippled's subscribe), in
+    // the API version of the last subscribe request. A ledger's ledgerClosed message comes before
+    // its transactions.
     bool ledger_stream = false, transactions_stream = false, subscribed = false, closed = false;
-    // The accounts followed are kept sorted, 20 bytes each: as base58 strings in a set, the
-    // 10000 a session may follow took about 1 MB, a GB over a thousand sessions.
+    // The accounts and MPT issuances followed are kept sorted, 20 and 24 bytes each: as base58
+    // strings in a set, 10000 accounts took about 1 MB, a GB over a thousand sessions.
     std::vector<::xrpl::AccountID> accounts;
+    std::vector<::xrpl::MPTID> mpts;
     std::set<std::string> books;
-    static constexpr std::size_t max_accounts = 10000, max_books = 1000, max_snapshots = 64;  // change() says why
+    // As xrpld 3.5.0: accounts, books (a book with `both` counts twice) and MPT issuances
+    // together, at most kMaxSubscriptionsPerConnection (InfoSub.h; xrpld's
+    // [max_subscriptions_per_connection] may change it), and at most kMaxSubscribeBookSnapshots
+    // book snapshot pages a subscribe request (Tuning.h; `both` is two), each up to
+    // kBookOffers.rDefault offers. Every followed account, book and issuance is matched against
+    // each ledger's transactions; a session at the cap holds a few MB (books most, as strings).
+    static constexpr std::size_t max_subscriptions = 100'000, max_snapshots = 100, snapshot_offers = 60;
     unsigned api_version = 1;
     std::uint32_t seen = 0;  // the last ledger whose messages were sent
     // Ledgers the hub rendered that the session has not had yet, in order. One without its
@@ -785,7 +866,10 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     void path_find(Json const& request);
     void start(http::request<http::string_body> request) {
         with([&](auto& s) {
-            s.read_message_max(64 * 1024);
+            // As xrpld 3.5.0 (BaseWSPeer: read_message_max(kMaxRequestSize)): a larger message
+            // closes the session with 1009 (message too big) and no reply. 3.4.1 read up to Beast's
+            // 16 MB and answered one past the limit jsonInvalid.
+            s.read_message_max(max_request_size);
             // A subscriber may only listen: it is pinged when quiet (and answers, as clients do)
             // rather than dropped after five minutes without sending anything.
             auto timeouts = websocket::stream_base::timeout::suggested(beast::role_type::server);
@@ -893,13 +977,16 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     void pump();
     // A ledger's messages this subscription wants: its ledgerClosed message first, then its
     // transactions in order; as rippled does, a transaction matching several subscriptions
-    // (the stream, an account, a book) is sent for each, once for however many accounts (or
-    // books) of the session it concerns.
+    // (the stream, an account, a book, an MPT issuance) is sent for each, once for however many
+    // accounts (or books, or issuances) of the session it concerns. (xrpld 3.5.0's
+    // pubValidatedTransaction sends the stream's copy, then the books', the accounts' and the
+    // MPT issuances' (pubMPTTransaction: the same message, its type "transaction" since #8539),
+    // all the same text, so the order among them is not seen.)
     void deliver(Rendered const& ledger) {
         if (ledger_stream && ledger.closed) send(ledger.closed, true);
         if (!wants_transactions()) return;
         auto const& version = ledger.versions[api_version - 1];
-        // Books are a set, accounts a sorted vector.
+        // Books are a set, accounts and issuances sorted vectors.
         auto contains = [](auto const& wanted, auto const& key) {
             if constexpr (requires { wanted.contains(key); }) return wanted.contains(key);
             else return std::binary_search(wanted.begin(), wanted.end(), key);
@@ -914,18 +1001,20 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             std::sort(out.begin(), out.end()); out.erase(std::unique(out.begin(), out.end()), out.end());
             return out;
         };
-        auto by_account = matching(accounts, version.accounts), by_book = matching(books, version.books);
-        auto a = by_account.begin(), b = by_book.begin();
+        auto by_account = matching(accounts, version.accounts), by_book = matching(books, version.books), by_mpt = matching(mpts, version.mpts);
+        auto a = by_account.begin(), b = by_book.begin(), m = by_mpt.begin();
         auto count = static_cast<std::uint32_t>(version.transactions.size());
+        auto next = [count](auto const& it, auto const& positions) -> std::uint32_t { return it != positions.end() ? *it : count; };
         for (std::uint32_t i = 0; i < count; ++i) {
-            if (!transactions_stream) i = std::min(a != by_account.end() ? *a : count, b != by_book.end() ? *b : count);
+            if (!transactions_stream) i = std::min({next(a, by_account), next(b, by_book), next(m, by_mpt)});
             if (i >= count) break;
             if (transactions_stream) send(version.transactions[i], true);
             if (a != by_account.end() && *a == i) { send(version.transactions[i], true); ++a; }
             if (b != by_book.end() && *b == i) { send(version.transactions[i], true); ++b; }
+            if (m != by_mpt.end() && *m == i) { send(version.transactions[i], true); ++m; }
         }
     }
-    bool wants_transactions() const { return transactions_stream || !accounts.empty() || !books.empty(); }
+    bool wants_transactions() const { return transactions_stream || !accounts.empty() || !books.empty() || !mpts.empty(); }
     // As xrpld's ServerHandler::processSession: an error unwrapped beside the request (its
     // secrets masked), a result under `result`; id, jsonrpc, ripplerpc and api_version echoed.
     static std::shared_ptr<std::string const> response_text(Json result, Json const& request) {
@@ -939,96 +1028,205 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
     void reply(Json result, Json const& request) {
         send(response_text(std::move(result), request));
     }
+    // A subscribe's book snapshot pages: the answer's field each goes in, and its book_offers.
+    using Snapshots = std::vector<std::pair<std::string, Json>>;
     // Books subscribed with `snapshot` answer with their offers in `ledger` (0: the newest), as
-    // xrpld's subscribe does: `offers`, or `bids` (the book) and `asks` (its reverse) with `both`.
-    // The ledger is the one the session's messages follow, so no offer change falls between.
-    void with_snapshots(Json const& request, std::uint32_t ledger, Json result, std::function<void(Json)> done) {
-        auto queries = std::make_shared<std::vector<std::pair<std::string, Json>>>();
-        for (auto const& book : request.value("books", Json::array())) {
-            if (!book.is_object() || !book.value("snapshot", false)) continue;
-            Json params{{"taker_pays", book.at("taker_pays")}, {"taker_gets", book.at("taker_gets")}, {"limit", 60}, {"api_version", api_version}};
-            if (ledger) params["ledger_index"] = ledger;
-            for (auto name : {"taker", "domain"}) if (book.contains(name)) params[name] = book.at(name);
-            bool both = book.value("both", false);
-            queries->push_back({both ? "bids" : "offers", params});
-            if (both) { auto reversed = params; std::swap(reversed["taker_pays"], reversed["taker_gets"]); queries->push_back({"asks", reversed}); }
-        }
+    // xrpld's subscribe does: a page of up to kBookOffers.rDefault offers each, in `offers`, or
+    // `bids` (the book) and `asks` (its reverse) with `both`, the pages for the same field
+    // appended in the order the request's entries name them (xrpld 3.4.1 and 3.5.0 alike). The
+    // ledger is the one the session's messages follow, so no offer change falls between.
+    void with_snapshots(Snapshots pages, std::uint32_t ledger, Json result, std::function<void(Json)> done) {
+        auto queries = std::make_shared<Snapshots>(std::move(pages));
+        if (ledger) for (auto& query : *queries) query.second["ledger_index"] = ledger;
         auto answer = std::make_shared<Json>(std::move(result));
         auto step = std::make_shared<std::function<void(std::size_t)>>();
         *step = [self = shared_from_this(), queries, answer, step, done = std::move(done)](std::size_t i) {
             if (i == queries->size()) { done(std::move(*answer)); *step = nullptr; return; }
             self->server.dispatch("book_offers", (*queries)[i].second, [answer, queries, step, i](Json offers) {
-                if (!offers.contains("error") && offers.contains("offers")) (*answer)[(*queries)[i].first] = offers.at("offers");
+                if (!offers.contains("error") && offers.contains("offers")) {
+                    auto& field = (*answer)[(*queries)[i].first];
+                    if (field.is_array()) for (auto& offer : offers.at("offers")) field.push_back(std::move(offer));
+                    else field = std::move(offers.at("offers"));
+                }
                 (*step)(i + 1);
             }, {}, self->unlimited);
         };
         (*step)(0);
     }
-    // rippled's subscribe/unsubscribe parameters for the streams served here; false when the
-    // request names none.
-    bool change(Json const& request, bool add) {
-        std::set<std::string> streams;
-        std::set<::xrpl::AccountID> ids;
+    // xrpld 3.5.0's subscribe and unsubscribe (Subscribe.cpp, Unsubscribe.cpp) for the streams
+    // served here, read and applied part by part in xrpld's order: url, streams (each as it is
+    // read), accounts, account_history_tx_stream, books, mpt_issuances. A part that fails answers
+    // its error with the parts before it left applied, as xrpld leaves them; a request naming
+    // nothing succeeds and changes nothing. A subscribe's book snapshots are left in `snapshots`.
+    void change(Json const& request, bool add, Snapshots& snapshots) {
+        // Whatever fails, `subscribed` says what the session now follows.
+        struct Recount {
+            WsSession& s;
+            ~Recount() { s.subscribed = s.ledger_stream || s.transactions_stream || !s.accounts.empty() || !s.books.empty() || !s.mpts.empty(); }
+        } recount{*this};
+        auto invalid = [] { return Failure{error(::xrpl::RpcInvalidParams)}; };
+        // Every client here is a public one, and `url` (subscriptions sent to a URL) an admin's.
+        if (request.contains("url")) throw Failure{error(::xrpl::RpcNoPermission)};
+        // ispSub->setApiVersion(context.apiVersion): every subscribe sets it, 1 when not given,
+        // before any part is read (received() refused one not valid).
+        if (add) api_version = request.contains("api_version") ? std::clamp<unsigned>(request.at("api_version").get<unsigned>(), 1, 2) : 1;
+        // The subscriptions a connection holds, against exceedsSubscriptionCap (InfoSub.h), and
+        // makeParamError's answer past it.
+        auto over = [this](std::size_t more) {
+            auto now = accounts.size() + books.size() + mpts.size();
+            return more > max_subscriptions || now > max_subscriptions - more;
+        };
+        auto too_many = [] { return Failure{error(::xrpl::RpcInvalidParams, "Too many subscriptions for this connection.")}; };
+        // Sorted ids added to (or taken from) a sorted list, in one merge.
+        auto merge = [add](auto& list, auto const& ids) {
+            std::remove_cvref_t<decltype(list)> out;
+            out.reserve(add ? list.size() + ids.size() : list.size());
+            if (add) std::set_union(list.begin(), list.end(), ids.begin(), ids.end(), std::back_inserter(out));
+            else std::set_difference(list.begin(), list.end(), ids.begin(), ids.end(), std::back_inserter(out));
+            out.shrink_to_fit();
+            list = std::move(out);
+        };
+        auto fresh = [](auto const& list, auto const& ids) {
+            return static_cast<std::size_t>(std::count_if(ids.begin(), ids.end(), [&](auto const& id) { return !std::binary_search(list.begin(), list.end(), id); }));
+        };
         if (request.contains("streams")) {
-            if (!request.at("streams").is_array()) throw Failure{error(::xrpl::RpcInvalidParams)};
-            for (auto const& stream : request.at("streams")) {
-                if (!stream.is_string() || (stream != "ledger" && stream != "transactions")) throw Failure{error(::xrpl::RpcStreamMalformed)};
-                streams.insert(stream.get<std::string>());
+            auto const& listed = request.at("streams");
+            if (!listed.is_array()) throw invalid();
+            // Unsubscribe takes xrpld's other streams too, never subscribed here: nothing to stop.
+            static std::set<std::string> const others{"server", "manifests", "transactions_proposed", "rt_transactions", "validations", "peer_status", "consensus"};
+            for (auto const& stream : listed) {
+                if (!stream.is_string()) throw Failure{error(::xrpl::RpcStreamMalformed)};
+                auto const& name = stream.get_ref<std::string const&>();
+                if (name == "ledger") ledger_stream = add;
+                else if (name == "transactions") transactions_stream = add;
+                else if (add && name == "peer_status") throw Failure{error(::xrpl::RpcNoPermission)};  // an admin's
+                else if (!add && others.contains(name)) continue;
+                else throw Failure{error(::xrpl::RpcStreamMalformed)};
             }
+        }
+        // An account list as xrpld's parseAccountIds reads it: every entry an address, or none.
+        auto account_ids = [](Json const& list) {
+            std::vector<::xrpl::AccountID> ids;
+            for (auto const& id : list) {
+                auto parsed = id.is_string() ? ::xrpl::parseBase58<::xrpl::AccountID>(id.get<std::string>()) : std::nullopt;
+                if (!parsed) return std::vector<::xrpl::AccountID>{};
+                ids.push_back(*parsed);
+            }
+            std::sort(ids.begin(), ids.end()); ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            return ids;
+        };
+        char const* proposed = request.contains("accounts_proposed") ? "accounts_proposed" : "rt_accounts";  // rt_accounts: deprecated
+        if (request.contains(proposed)) {
+            if (!request.at(proposed).is_array()) throw invalid();
+            if (account_ids(request.at(proposed)).empty()) throw Failure{error(::xrpl::RpcActMalformed)};
+            // Proposed transactions are not served, only validated ones: none to follow or stop.
+            if (add) throw Failure{error(::xrpl::RpcNotSupported)};
         }
         if (request.contains("accounts")) {
-            if (!request.at("accounts").is_array() || request.at("accounts").empty()) throw Failure{error(::xrpl::RpcActMalformed)};
-            for (auto const& id : request.at("accounts")) {
-                auto parsed = id.is_string() ? ::xrpl::parseBase58<::xrpl::AccountID>(id.get<std::string>()) : std::nullopt;
-                if (!parsed) throw Failure{error(::xrpl::RpcActMalformed)};
-                ids.insert(*parsed);
-            }
+            if (!request.at("accounts").is_array()) throw invalid();
+            auto ids = account_ids(request.at("accounts"));
+            if (ids.empty()) throw Failure{error(::xrpl::RpcActMalformed)};
+            if (add && over(fresh(accounts, ids))) throw too_many();
+            merge(accounts, ids);
         }
-        // Books: taker_pays is the issue going in, taker_gets the one coming out; `both` adds
-        // the reverse book.
-        std::set<std::string> keys;
+        if (request.contains("account_history_tx_stream")) {
+            // xrpld 3.5.0 gives it to admins only (3.4.1 to anyone, on a node keeping transaction
+            // tables). Unsubscribe reads it and has none to stop.
+            if (add) throw Failure{error(::xrpl::RpcNoPermission)};
+            auto const& stream = request.at("account_history_tx_stream");
+            auto const* account = stream.is_object() && stream.contains("account") ? &stream.at("account") : nullptr;
+            if (!account || !account->is_string() || !::xrpl::parseBase58<::xrpl::AccountID>(account->get<std::string>())) throw invalid();
+            if (stream.contains("stop_history_tx_only") && !stream.at("stop_history_tx_only").is_boolean()) throw invalid();
+        }
         if (request.contains("books")) {
-            if (!request.at("books").is_array() || request.at("books").empty()) throw Failure{error(::xrpl::RpcInvalidParams)};
-            for (auto const& book : request.at("books")) {
-                if (!book.is_object() || !book.contains("taker_pays") || !book.contains("taker_gets")) throw Failure{error(::xrpl::RpcInvalidParams)};
-                auto domain = book.value("domain", std::string());
+            auto const& listed = request.at("books");
+            if (!listed.is_array()) throw invalid();
+            // Past the books a connection may hold and the snapshots a request may read, an entry
+            // adds nothing a request needs: refused before any is read.
+            if (add && listed.size() > max_subscriptions && listed.size() - max_subscriptions > max_snapshots)
+                throw Failure{error(::xrpl::RpcInvalidParams, "Too many book entries in one request.")};
+            struct Entry {
+                ::xrpl::Book book;
+                std::optional<::xrpl::AccountID> taker;
+                bool both = false, snapshot = false;
+            };
+            std::vector<Entry> entries;
+            for (auto const& j : listed) {
+                auto side = [&](char const* name) { return j.contains(name) && (j.at(name).is_object() || j.at(name).is_null()); };
+                if (!j.is_object() || !side("taker_pays") || !side("taker_gets")) throw invalid();
+                Entry entry;
+                if (auto code = book_side(entry.book.in, j, "taker_pays"); code != ::xrpl::RpcSuccess) throw Failure{error(code)};
+                if (auto code = book_side(entry.book.out, j, "taker_gets"); code != ::xrpl::RpcSuccess) throw Failure{error(code)};
+                if (entry.book.in == entry.book.out) throw Failure{error(::xrpl::RpcBadMarket)};
+                if (add && j.contains("taker")) {
+                    if (!j.at("taker").is_string()) throw Failure{error(::xrpl::RpcActMalformed)};
+                    entry.taker = ::xrpl::parseBase58<::xrpl::AccountID>(j.at("taker").get<std::string>());
+                    if (!entry.taker) throw Failure{error(::xrpl::RpcActMalformed)};
+                }
+                if (j.contains("domain")) {
+                    ::xrpl::uint256 domain;
+                    if (!j.at("domain").is_string() || !domain.parseHex(j.at("domain").get<std::string>())) throw Failure{error(::xrpl::RpcDomainMalformed)};
+                    entry.book.domain = domain;
+                }
+                if (add && !::xrpl::isConsistent(entry.book)) throw Failure{error(::xrpl::RpcBadMarket)};
+                entry.both = member_true(j, "both") || member_true(j, "both_sides");                   // both_sides: deprecated
+                entry.snapshot = add && (member_true(j, "snapshot") || member_true(j, "state_now"));  // state_now: deprecated
+                if (!add) {
+                    // Unsubscribe stops each entry's books as it reads it (a later entry that fails
+                    // leaves them stopped). One never subscribed is nothing to stop.
+                    try {
+                        books.erase(book_key_of(entry.book));
+                        if (entry.both) books.erase(book_key_of(::xrpl::reversed(entry.book)));
+                    } catch (std::exception const&) {}
+                    continue;
+                }
+                entries.push_back(std::move(entry));
+            }
+            if (add) {
+                // Since 3.5.0 every entry is read before any is subscribed (a malformed one refuses
+                // them all), the snapshot pages are counted (each entry its own, `both` two), and the
+                // books, a repeated one once, count against the connection's subscriptions.
+                std::size_t pages = 0;
+                for (auto const& entry : entries) if (entry.snapshot) pages += entry.both ? 2 : 1;
+                if (pages > max_snapshots) throw Failure{error(::xrpl::RpcInvalidParams, "Too many book snapshots in one request.")};
+                std::set<std::string> keys;
                 try {
-                    keys.insert(rpc::book_key(book.at("taker_pays"), book.at("taker_gets"), domain));
-                    if (book.value("both", false)) keys.insert(rpc::book_key(book.at("taker_gets"), book.at("taker_pays"), domain));
+                    for (auto const& entry : entries) {
+                        keys.insert(book_key_of(entry.book));
+                        if (entry.both) keys.insert(book_key_of(::xrpl::reversed(entry.book)));
+                    }
                 } catch (std::exception const&) { throw Failure{error(::xrpl::RpcBadMarket)}; }
+                if (over(static_cast<std::size_t>(std::count_if(keys.begin(), keys.end(), [&](auto const& key) { return !books.contains(key); })))) throw too_many();
+                books.insert(keys.begin(), keys.end());
+                for (auto const& entry : entries) {
+                    if (!entry.snapshot) continue;
+                    // getBookPage with the entry's taker, or noAccount().
+                    Json params{{"taker_pays", asset_json(entry.book.in)}, {"taker_gets", asset_json(entry.book.out)}, {"limit", snapshot_offers},
+                                {"api_version", api_version}, {"taker", ::xrpl::toBase58(entry.taker ? *entry.taker : ::xrpl::noAccount())}};
+                    if (entry.book.domain) params["domain"] = ::xrpl::to_string(*entry.book.domain);
+                    if (!entry.both) { snapshots.emplace_back("offers", std::move(params)); continue; }
+                    snapshots.emplace_back("bids", params);
+                    std::swap(params["taker_pays"], params["taker_gets"]);
+                    snapshots.emplace_back("asks", std::move(params));
+                }
             }
         }
-        for (auto name : {"accounts_proposed", "url"})
-            if (request.contains(name)) throw Failure{error(::xrpl::RpcNotSupported)};
-        if (streams.empty() && ids.empty() && keys.empty()) return false;
-        // Each account and book a session follows is kept and matched against every ledger's
-        // transactions, and each snapshot book is a book_offers read: a client gets that much.
-        // (xrpld allows 100000 subscriptions a connection, InfoSub.h's
-        // kMaxSubscriptionsPerConnection; the 10000 accounts here are what one client needs.)
-        if (add) {
-            auto const asked = request.value("books", Json::array());
-            std::size_t snapshots = std::count_if(asked.begin(), asked.end(), [](Json const& book) { return book.value("snapshot", false); });
-            std::size_t more_accounts = std::count_if(ids.begin(), ids.end(), [&](auto const& id) { return !std::binary_search(accounts.begin(), accounts.end(), id); });
-            std::size_t more_books = std::count_if(keys.begin(), keys.end(), [&](auto const& key) { return !books.contains(key); });
-            if (accounts.size() + more_accounts > max_accounts || books.size() + more_books > max_books || snapshots > max_snapshots) {
-                auto refused = error(::xrpl::RpcInvalidParams);
-                refused["error_message"] = "A session follows at most " + std::to_string(max_accounts) + " accounts and " + std::to_string(max_books) +
-                                           " books, with at most " + std::to_string(max_snapshots) + " snapshots a request.";
-                throw Failure{refused};
+        // mpt_issuances (xrpld 3.5.0): the MPT issuances whose transactions the session receives,
+        // as parseMPTIssuanceIDs reads them (every entry an issuance id in hex, or none).
+        if (request.contains("mpt_issuances")) {
+            auto const& listed = request.at("mpt_issuances");
+            if (!listed.is_array()) throw invalid();
+            std::vector<::xrpl::MPTID> ids;
+            for (auto const& id : listed) {
+                ::xrpl::MPTID parsed;
+                if (!id.is_string() || !parsed.parseHex(id.get<std::string>())) { ids.clear(); break; }
+                ids.push_back(parsed);
             }
+            if (ids.empty()) throw invalid();
+            std::sort(ids.begin(), ids.end()); ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            if (add && over(fresh(mpts, ids))) throw too_many();
+            merge(mpts, ids);
         }
-        for (auto const& key : keys) { if (add) books.insert(key); else books.erase(key); }
-        if (streams.contains("ledger")) ledger_stream = add;
-        if (streams.contains("transactions")) transactions_stream = add;
-        // Both sorted, so the change is one merge.
-        std::vector<::xrpl::AccountID> followed;
-        followed.reserve(add ? accounts.size() + ids.size() : accounts.size());
-        if (add) std::set_union(accounts.begin(), accounts.end(), ids.begin(), ids.end(), std::back_inserter(followed));
-        else std::set_difference(accounts.begin(), accounts.end(), ids.begin(), ids.end(), std::back_inserter(followed));
-        followed.shrink_to_fit();
-        accounts = std::move(followed);
-        subscribed = ledger_stream || transactions_stream || !accounts.empty() || !books.empty();
-        return true;
     }
     // The next subscribe or unsubscribe, once the one before it is answered.
     void next_change() {
@@ -1037,47 +1235,51 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
         auto request = std::move(changes.front()); changes.pop_front();
         auto self = shared_from_this();
         auto finish = [self, request](Json result) { self->reply(std::move(result), request); self->changing = false; self->settle(); self->next_change(); };
-        bool add = false, was = subscribed, with_ledger = false;
+        bool was = subscribed, with_ledger = false;
+        bool add = request.at(request.contains("command") ? "command" : "method") == "subscribe";  // received() checked both
+        Snapshots snapshots;
         std::optional<Json> refused;
         try {
-            add = request.at(request.contains("command") ? "command" : "method") == "subscribe";
-            if (!change(request, add)) throw Failure{error(::xrpl::RpcInvalidParams)};
-            if (add && request.contains("api_version") && request.at("api_version").is_number_unsigned())
-                api_version = std::clamp<unsigned>(request.at("api_version").get<unsigned>(), 1, 2);
+            change(request, add, snapshots);
             auto const& streams = request.value("streams", Json::array());
             with_ledger = std::find(streams.begin(), streams.end(), "ledger") != streams.end();
         } catch (Failure const& failure) { refused = failure.value; }
           catch (std::exception const&) { refused = error(::xrpl::RpcInvalidParams); }
-        if (refused) { finish(std::move(*refused)); return; }
-        if (!add) { finish({{"status", "success"}}); return; }
-        // Messages wait while snapshots are read (`holding`), then follow the answer. Holding ends
-        // before the answer is sent: sending it starts the next change, which may hold again.
+        if (!add || !subscribed) { finish(refused ? std::move(*refused) : Json{{"status", "success"}}); return; }
+        // Messages wait while the answer is read (`holding`), then follow it. Holding ends before
+        // the answer is sent: sending it starts the next change, which may hold again.
         auto answered = [self, finish](Json answer) { self->holding = false; finish(std::move(answer)); self->pump(); };
         if (was) {
-            // Already subscribed: the snapshots are read in the last ledger whose messages were
-            // sent, and a new book's messages for later ledgers wait for them.
-            auto const& books = request.value("books", Json::array());
-            if (std::none_of(books.begin(), books.end(), [](Json const& book) { return book.is_object() && book.value("snapshot", false); })) { finish({{"status", "success"}}); return; }
+            // Already subscribed: the answer (with the ledger stream its ledger's fields, as
+            // xrpld's subLedger gives them each time, and the snapshots) is read in the last
+            // ledger whose messages were sent, and the messages for later ledgers wait for it.
+            if (refused || (!with_ledger && snapshots.empty())) { finish(refused ? std::move(*refused) : Json{{"status", "success"}}); return; }
             holding = true;
-            with_snapshots(request, seen, {{"status", "success"}}, answered);
+            auto read = [self, snapshots, answered](Json result) { self->with_snapshots(snapshots, self->seen, std::move(result), answered); };
+            if (!with_ledger) { read({{"status", "success"}}); return; }
+            server.dispatch("_ledger_event", Json{{"ledger_index", seen}}, [read](Json result) {
+                read(result.contains("error") ? Json{{"status", "success"}} : std::move(result));
+            }, {}, unlimited);
             return;
         }
-        server.dispatch("_ledger_event", Json::object(), [self, request, with_ledger, answered](Json result) {
+        server.dispatch("_ledger_event", Json::object(), [self, snapshots, with_ledger, refused, answered](Json result) {
             // Messages start after the ledger current at the first subscription. The session joins
             // the stream now, holding its messages until the answer (with snapshots read in that
-            // ledger) is sent.
+            // ledger) is sent. A subscribe refused after a part of it applied (as xrpld leaves
+            // it) joins too, and answers its error.
             if (result.contains("error")) {
                 // No ledger to start after: the subscription is not made (the session had none).
                 self->ledger_stream = self->transactions_stream = self->subscribed = false;
-                self->accounts.clear(); self->books.clear();
-                answered(std::move(result));
+                self->accounts.clear(); self->books.clear(); self->mpts.clear();
+                answered(refused ? *refused : std::move(result));
                 return;
             }
             self->seen = result.at("ledger_index");
-            if (!with_ledger) result = {{"status", "success"}};
             self->holding = true;
             stream_join(self);
-            self->with_snapshots(request, self->seen, result, answered);
+            if (refused) { answered(*refused); return; }
+            if (!with_ledger) result = {{"status", "success"}};
+            self->with_snapshots(snapshots, self->seen, std::move(result), answered);
         }, {}, unlimited);
     }
     void read() {
@@ -1098,7 +1300,8 @@ struct WsSession : std::enable_shared_from_this<WsSession> {
             try { request = parse_request(text); } catch (std::exception const&) { request = nullptr; }
             if (!request.is_object()) {
                 // As xrpld's onWSMessage: anything it cannot parse, or that is no object.
-                send(std::make_shared<std::string const>(Json{{"type", "error"}, {"error", "jsonInvalid"}, {"value", text}}.dump(-1, ' ', false, Json::error_handler_t::replace)));
+                // Its value echoes the first 256 bytes since xrpld 3.5.0 (echoed).
+                send(std::make_shared<std::string const>(Json{{"type", "error"}, {"error", "jsonInvalid"}, {"value", echoed(text)}}.dump(-1, ' ', false, Json::error_handler_t::replace)));
                 read();
                 return;
             }
@@ -1353,6 +1556,12 @@ struct StreamHub : std::enable_shared_from_this<StreamHub> {
             for (auto const& a : item.at("accounts"))
                 if (auto id = ::xrpl::parseBase58<::xrpl::AccountID>(a.get<std::string>())) note(out.accounts[*id]);
             for (auto const& b : item.value("books", Json::array())) note(out.books[b.get<std::string>()]);
+            // The MPT issuances it concerns, as xrpld 3.5.0's pubMPTTransaction finds them
+            // (TxMeta::getAffectedMPTs), whatever its result.
+            for (auto const& m : item.value("mpt_issuances", Json::array())) {
+                ::xrpl::MPTID id;
+                if (m.is_string() && id.parseHex(m.get<std::string>())) note(out.mpts[id]);
+            }
         }
         return out;
     }
@@ -1574,6 +1783,12 @@ struct HttpSession : std::enable_shared_from_this<HttpSession> {
         return body.dump();
     }
     void respond(Json result) { respond_text(body_text(std::move(result))); }
+    // subscribe and unsubscribe over HTTP, as xrpld's handlers answer them with no WebSocket
+    // session: invalidParams without a url, noPermission with one (an admin's).
+    static std::optional<Json> sessionless(std::string const& method, Json const& params) {
+        if (method != "subscribe" && method != "unsubscribe") return std::nullopt;
+        return error(params.is_object() && params.contains("url") ? ::xrpl::RpcNoPermission : ::xrpl::RpcInvalidParams);
+    }
     // A request xrpld refuses before running it: 400 and a line of text (its httpReply).
     void refuse(std::string const& why) { respond_text(why + "\r\n", http::status::bad_request); }
     void respond_text(std::string body, http::status status = http::status::ok) {
@@ -1602,7 +1817,9 @@ struct HttpSession : std::enable_shared_from_this<HttpSession> {
         read();
     }
     void read(std::chrono::seconds wait = std::chrono::seconds{30}) {
-        parser.emplace(); parser->body_limit(64 * 1024);
+        // Beast's own default for a request (1 MiB), which xrpld's BaseHTTPPeer reads with: a body
+        // past it ends the connection, one past max_request_size is refused (received).
+        parser.emplace(); parser->body_limit(1 << 20);
         with([&](auto& s) {
             beast::get_lowest_layer(s).expires_after(wait);
             http::async_read(s, input, *parser, [self = shared_from_this()](beast::error_code ec, std::size_t) { self->received(ec); });
@@ -1623,6 +1840,9 @@ struct HttpSession : std::enable_shared_from_this<HttpSession> {
                 return;
             }
             if (request.method() != http::verb::post) { self->respond(error(::xrpl::RpcInvalidParams)); return; }
+            // xrpld's processRequest: a request past kMaxRequestSize is refused unread, so with no
+            // Reader message.
+            if (request.body().size() > max_request_size) { self->refuse("Unable to parse request: "); return; }
             Json document;
             try { document = parse_request(request.body()); }
             catch (Unparsable const& failure) { self->refuse(std::string("Unable to parse request: ") + failure.what()); return; }
@@ -1651,6 +1871,7 @@ struct HttpSession : std::enable_shared_from_this<HttpSession> {
             if (internal(method, self->client, self->server.options.loopback_trusted)) {
                 self->respond_text(body_text(error(::xrpl::RpcUnknownCommand), params, method)); return;
             }
+            if (auto answer = sessionless(method, params)) { self->respond_text(body_text(std::move(*answer), params, method)); return; }
             self->server.dispatch_text(method, params, [params, method](Json result) { return body_text(std::move(result), params, method); },
                                        [self](std::string body) { self->respond_text(std::move(body)); }, self->client, self->unlimited);
         }

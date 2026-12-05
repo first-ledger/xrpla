@@ -233,7 +233,7 @@ struct PeerRelay::Impl {
         try {
             r::SerialIter it(bytes.data(), bytes.size());
             parsed = std::make_shared<r::STValidation>(it, [](r::PublicKey const& signer) { return r::calcNodeID(signer); },
-                                                       r::STValidation::DeserializeOptions{false, true});
+                                                       r::STValidation::DeserializeOptions{false});
         } catch (std::exception const&) { ++validations.invalid; penalize(from, malformed_fee); return std::nullopt; }
         auto key = raw(r::sha512Half(r::makeSlice(bytes)));
         if (!sighting(from, key, now)) { ++validations.duplicate; return std::nullopt; }

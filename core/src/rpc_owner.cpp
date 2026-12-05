@@ -1,6 +1,9 @@
-// Owner-directory methods, following the rippled 3.2 handlers line for line:
+// Owner-directory methods, following the xrpld 3.5.0 handlers line for line:
 // limits count every visited directory entry, a marker is returned only when
-// another entry follows, and markers are checked against the requesting account.
+// another entry follows, and markers are checked against the requesting account's
+// owner directory. xrpld 3.5.0 parses account_lines, _offers, _channels, _currencies
+// and _nfts through its rpc-spec layer (xrpl-rpc-spec 0.1.28) before it looks up the
+// ledger: check_owner() makes those checks, in the spec's order.
 #include "rpc.hpp"
 #include <xrpl/ledger/helpers/SponsorHelpers.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -10,8 +13,11 @@
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/nft.h>
 #include <xrpl/protocol/nftPageMask.h>
+#include <array>
 #include <charconv>
 #include <set>
+#include <string_view>
+#include <tuple>
 
 namespace xrpla::core::rpc {
 [[noreturn]] void fail_into(Json result, r::ErrorCodeI code, std::string const& message) {
@@ -89,46 +95,139 @@ std::optional<r::uint256> successor(Context const& ctx, r::uint256 const& key, r
 }
 
 namespace {
-bool related(std::shared_ptr<r::SLE const> const& sle, r::AccountID const& owner) {
-    if (sle->getType() == r::ltRIPPLE_STATE)
-        return sle->getFieldAmount(r::sfLowLimit).getIssuer() == owner || sle->getFieldAmount(r::sfHighLimit).getIssuer() == owner;
-    if (sle->isFieldPresent(r::sfAccount))
-        return sle->getAccountID(r::sfAccount) == owner || (sle->isFieldPresent(r::sfDestination) && sle->getAccountID(r::sfDestination) == owner);
-    if (sle->getType() == r::ltSIGNER_LIST) return sle->key() == r::keylet::signerList(owner).key;
-    if (sle->getType() == r::ltNFTOKEN_OFFER) return sle->getAccountID(r::sfOwner) == owner;
+// xrpld 3.5.0's isOnOwnerDirPage (RPCHelpers.cpp): page `page` of the account's owner directory
+// exists and lists `key`.
+bool on_owner_dir_page(Context const& ctx, r::AccountID const& owner, r::uint256 const& key, std::uint64_t page) {
+    auto dir = ctx.read(r::keylet::page(r::keylet::ownerDir(owner), page));
+    if (!dir) return false;
+    for (auto const& listed : dir->getFieldV256(r::sfIndexes)) if (listed == key) return true;
     return false;
 }
-// "INDEX,HINT"; `field_errors` selects rippled's invalidFieldError(marker) over rpcINVALID_PARAMS.
-std::pair<r::uint256, std::uint64_t> owner_marker(Context const& ctx, r::AccountID const& owner, bool field_errors) {
-    auto const& p = ctx.params;
-    if (!p.contains("marker")) return {};
-    if (!p.at("marker").is_string()) fail(r::RpcInvalidParams, "Invalid field 'marker', not string.");
-    auto bad = [&]() { if (field_errors) fail(r::RpcInvalidParams, "Invalid field 'marker'."); fail(r::RpcInvalidParams); };
-    auto text = p.at("marker").get<std::string>();
+// xrpld 3.5.0's findOwnerDirPage (RPCHelpers.cpp, PR 8274): the page of the account's owner
+// directory that lists the entry, trying start_hint()'s page first and then the page each of the
+// entry's owner-directory node fields names (kOwnerDirNodeFields, in its order); nothing if none
+// does. It replaced 3.4.1's isRelatedToAccount allowlist (trust line sides, sfAccount or
+// sfDestination, the signer list, an NFT offer's owner), so a marker on any entry the directory
+// lists, a Credential or a newer type among them, now pages on.
+std::optional<std::uint64_t> owner_dir_page(Context const& ctx, r::SLE const& sle, r::AccountID const& owner) {
+    static std::array<r::SField const*, 9> const node_fields{&r::sfOwnerNode, &r::sfLowNode, &r::sfHighNode, &r::sfDestinationNode,
+        &r::sfIssuerNode, &r::sfSubjectNode, &r::sfSponseeNode, &r::sfLoanBrokerNode, &r::sfVaultNode};
+    auto hint = start_hint(sle, owner);
+    if (on_owner_dir_page(ctx, owner, sle.key(), hint)) return hint;
+    for (auto const* field : node_fields) {
+        if (!sle.isFieldPresent(*field)) continue;
+        auto page = sle.getFieldU64(*field);
+        if (page != hint && on_owner_dir_page(ctx, owner, sle.key(), page)) return page;
+    }
+    return std::nullopt;
+}
+// "INDEX,HINT" as xrpld 3.5.0's parseAccountMarker reads it (RPCHelpers.cpp), which the spec's
+// accountMarkerStr converters use: a comma, 64 hex digits before it, and after it (up to any
+// second comma, the rest ignored) a decimal page, one leading '+' allowed.
+std::optional<std::pair<r::uint256, std::uint64_t>> parse_owner_marker(std::string_view text) {
     auto comma = text.find(',');
+    if (comma == std::string_view::npos) return std::nullopt;
     r::uint256 after;
-    if (comma == std::string::npos || !after.parseHex(text.substr(0, comma))) bad();
+    if (!after.parseHex(text.substr(0, comma))) return std::nullopt;
     auto tail = text.substr(comma + 1);
-    if (auto second = tail.find(','); second != std::string::npos) tail = tail.substr(0, second);
-    // xrpld 3.4.1's toUInt64 (beast::lexicalCastChecked): decimal digits, a leading '+' allowed.
-    if (!tail.empty() && tail.front() == '+') tail.erase(0, 1);
+    tail = tail.substr(0, tail.find(','));
+    if (tail.starts_with('+')) tail.remove_prefix(1);
     std::uint64_t hint = 0;
     auto [end, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), hint);
-    if (tail.empty() || ec != std::errc{} || end != tail.data() + tail.size()) bad();
-    auto sle = ctx.read({r::ltANY, after});
-    if (!sle || !related(sle, owner)) fail(r::RpcInvalidParams);
-    return {after, hint};
+    if (ec != std::errc{} || end != tail.data() + tail.size()) return std::nullopt;
+    return std::pair{after, hint};
 }
-// The account a method names. A malformed one is actMalformed with the ledger's fields, as xrpld's
-// injectError leaves them (account_lines, _offers, _objects, _currencies), or alone, as its
-// rpcError does (account_channels, account_nfts).
-r::AccountID owner_of(Context const& ctx, char const* field = "account", bool bare = false) {
-    auto address = text(ctx.params, field);
-    auto parsed = r::parseBase58<r::AccountID>(address);
-    if (!parsed) { if (bare) fail(r::RpcActMalformed); fail_into(ctx.base(), r::RpcActMalformed); }
+// The `marker` field as the spec's accountMarkerStr (`field_errors`: account_offers) or
+// accountMarkerStrInvalidParams (account_lines, _channels, _currencies) checks it: not a string
+// is "Invalid field 'marker', not string.", one that does not parse "Invalid field 'marker'." or
+// plain invalidParams. Nothing when absent.
+std::optional<std::pair<r::uint256, std::uint64_t>> marker_field(Json const& p, bool field_errors) {
+    if (!p.contains("marker")) return std::nullopt;
+    if (!p.at("marker").is_string()) fail(r::RpcInvalidParams, "Invalid field 'marker', not string.");
+    auto parsed = parse_owner_marker(p.at("marker").get_ref<std::string const&>());
+    if (!parsed) { if (field_errors) fail(r::RpcInvalidParams, "Invalid field 'marker'."); fail(r::RpcInvalidParams); }
+    return parsed;
+}
+// Where account_lines, _offers and _channels resume: the marker's entry must exist and be listed
+// by the account's owner directory (owner_dir_page), else plain invalidParams. The marker's own
+// page is only where the walk looks first.
+std::pair<r::uint256, std::uint64_t> owner_marker(Context const& ctx, r::AccountID const& owner, bool field_errors) {
+    auto parsed = marker_field(ctx.params, field_errors);
+    if (!parsed) return {};
+    auto sle = ctx.read({r::ltANY, parsed->first});
+    if (!sle || !owner_dir_page(ctx, *sle, owner)) fail(r::RpcInvalidParams);
+    return *parsed;
+}
+// The spec's account converters for a present field: deferredAccountId (account_lines, _offers,
+// _currencies' accountOrIdent, account_lines' peer) or accountId (account_channels, account_nfts,
+// account_channels' destination_account). Not a string is "Invalid field '<field>'."; a malformed
+// address is actMalformed alone from accountId, and nothing from deferredAccountId, whose handler
+// reports it after the ledger lookup.
+std::optional<r::AccountID> account_field(Json const& p, std::string const& field, bool deferred) {
+    if (!p.at(field).is_string()) fail(r::RpcInvalidParams, "Invalid field '" + field + "'.");
+    auto parsed = r::parseBase58<r::AccountID>(p.at(field).get_ref<std::string const&>());
+    if (!parsed && !deferred) fail(r::RpcActMalformed);
+    return parsed;
+}
+// A required account field (the spec's `required`): missing is "Missing field '<field>'.".
+void required_account(Json const& p, std::string const& field, bool deferred) {
+    if (!p.contains(field)) fail(r::RpcInvalidParams, "Missing field '" + field + "'.");
+    account_field(p, field, deferred);
+}
+// An optional account field under the spec's emptyAsAbsent: an empty string is no field at all.
+void optional_account(Json const& p, std::string const& field, bool deferred) {
+    if (!p.contains(field)) return;
+    if (p.at(field).is_string() && p.at(field).get_ref<std::string const&>().empty()) return;
+    account_field(p, field, deferred);
+}
+// account_currencies' limits (xrpld 3.5.0's tuning::kAccountCurrencies).
+constexpr std::uint32_t kCurrenciesMin = 10, kCurrenciesDefault = 10000, kCurrenciesMax = 10000;
+// The account a method names, its field already checked by check_owner(). A malformed one (the
+// spec's deferredAccountId: account_lines, _offers, _currencies) is actMalformed with the ledger's
+// fields, as xrpld 3.5.0's writeResult injects it.
+r::AccountID owner_of(Context const& ctx, char const* field = "account") {
+    auto parsed = r::parseBase58<r::AccountID>(text(ctx.params, field));
+    if (!parsed) fail_into(ctx.base(), r::RpcActMalformed);
     return *parsed;
 }
 std::string hex_key(r::uint256 const& key) { return r::to_string(key); }
+// xrpld 3.5.0's rpc-spec input checks (xrpl-rpc-spec 0.1.28, handlers/<method>/Spec.hpp) for the
+// spec-based owner methods: field by field in the spec's order, the first failure answered alone
+// (no ledger fields). The spec's ledgerSelector (the ledger fields' syntax) comes before these and
+// the ledger lookup after them, so a bad limit or marker now wins over a missing ledger, a
+// malformed account and an account not found. account_objects is still 3.4.1's doAccountObjects
+// in 3.5.0: nothing here.
+void spec_checks(std::string const& method, Json const& p) {
+    if (method == "account_lines") {
+        required_account(p, "account", true);
+        optional_account(p, "peer", true);
+        // ignore_default: asBool on xrpld, never refused.
+        (void)limit_field(p, 10, 200, 400);
+        marker_field(p, false);
+    } else if (method == "account_offers") {
+        required_account(p, "account", true);
+        (void)limit_field(p, 10, 200, 400);
+        marker_field(p, true);
+    } else if (method == "account_channels") {
+        required_account(p, "account", false);
+        optional_account(p, "destination_account", false);
+        (void)limit_field(p, 10, 200, 400);
+        marker_field(p, false);
+    } else if (method == "account_currencies") {
+        // accountOrIdent: `ident` only when `account` is absent; neither is "Missing field 'account'.".
+        required_account(p, p.contains("account") || !p.contains("ident") ? "account" : "ident", true);
+        (void)limit_field(p, kCurrenciesMin, kCurrenciesDefault, kCurrenciesMax);
+        marker_field(p, false);
+    } else if (method == "account_nfts") {
+        required_account(p, "account", false);
+        (void)limit_field(p, 20, 100, 400);
+        if (p.contains("marker")) {  // type<std::string> with its own message, then asUint256
+            if (!p.at("marker").is_string()) fail(r::RpcInvalidParams, "Invalid field 'marker', not string.");
+            if (r::uint256 marker; !marker.parseHex(p.at("marker").get_ref<std::string const&>()))
+                fail(r::RpcInvalidParams, "Invalid field 'marker'.");
+        }
+    }
+}
 
 Json line_json(r::SLE const& line, r::AccountID const& owner) {
     auto low = line.getFieldAmount(r::sfLowLimit), high = line.getFieldAmount(r::sfHighLimit);
@@ -165,13 +264,16 @@ Json paged(Context const& ctx, r::AccountID const& owner, std::uint32_t limit, s
     return result;
 }
 
+// xrpld 3.5.0's AccountLinesHandler::process: after the spec's checks and the ledger lookup, a
+// malformed account, the account not found, a malformed peer (with the ledger's fields), then
+// the marker's entry.
 Json account_lines(Context const& ctx) {
+    spec_checks("account_lines", ctx.params);
     auto owner = owner_of(ctx);
     if (!ctx.read(r::keylet::account(owner))) fail(r::RpcActNotFound);
     std::optional<r::AccountID> peer;
     if (ctx.params.contains("peer")) {
-        if (!ctx.params.at("peer").is_string()) fail(r::RpcInvalidParams, "Invalid field 'peer'.");  // xrpld 3.4.0
-        auto text = ctx.params.at("peer").get<std::string>();
+        auto const& text = ctx.params.at("peer").get_ref<std::string const&>();  // a string: spec_checks
         if (!text.empty()) { peer = r::parseBase58<r::AccountID>(text); if (!peer) fail_into(ctx.base(), r::RpcActMalformed); }
     }
     auto limit = limit_field(ctx.params, 10, 200, 400);
@@ -193,6 +295,7 @@ Json account_lines(Context const& ctx) {
 }
 
 Json account_offers(Context const& ctx) {
+    spec_checks("account_offers", ctx.params);
     auto owner = owner_of(ctx);
     if (!ctx.read(r::keylet::account(owner))) fail(r::RpcActNotFound);
     auto limit = limit_field(ctx.params, 10, 200, 400);
@@ -212,17 +315,15 @@ Json account_offers(Context const& ctx) {
 
 Json account_channels(Context const& ctx) {
     auto const& p = ctx.params;
-    auto owner = owner_of(ctx, "account", true);
+    // xrpld 3.5.0's spec parses both accounts (accountId) before the ledger lookup: a malformed
+    // account or destination_account is actMalformed alone, ahead of the account not found.
+    spec_checks("account_channels", p);
+    auto owner = owner_of(ctx);
     if (!ctx.read(r::keylet::account(owner))) fail(r::RpcActNotFound);
     std::optional<r::AccountID> destination;
-    if (p.contains("destination_account")) {
-        // As xrpld: not a string is an invalid field; an empty one filters nothing.
-        if (!p.at("destination_account").is_string()) fail(r::RpcInvalidParams, "Invalid field 'destination_account'.");
-        if (auto named = p.at("destination_account").get<std::string>(); !named.empty()) {
+    if (p.contains("destination_account"))  // a string, an empty one filtering nothing (emptyAsAbsent)
+        if (auto const& named = p.at("destination_account").get_ref<std::string const&>(); !named.empty())
             destination = r::parseBase58<r::AccountID>(named);
-            if (!destination) fail(r::RpcActMalformed);
-        }
-    }
     auto limit = limit_field(p, 10, 200, 400);
     auto start = owner_marker(ctx, owner, false);
     Json channels = Json::array();
@@ -247,23 +348,46 @@ Json account_channels(Context const& ctx) {
     return result;
 }
 
+// xrpld 3.5.0's AccountCurrenciesHandler: paged as account_lines is, the limit (10 to 10,000,
+// default 10,000) counting every directory entry walked, and the currencies those entries' trust
+// lines give. The marker names the last entry walked and the page that lists it (getOwnerDirPage,
+// formatAccountMarker); a marker comes back only when an entry follows. A marker given must name
+// a key its page lists (isOnOwnerDirPage), else plain invalidParams; the entry is not read.
 Json account_currencies(Context const& ctx) {
+    spec_checks("account_currencies", ctx.params);
     auto owner = owner_of(ctx, ctx.params.contains("account") ? "account" : "ident");
     if (!ctx.read(r::keylet::account(owner))) fail(r::RpcActNotFound);
+    auto limit = limit_field(ctx.params, kCurrenciesMin, kCurrenciesDefault, kCurrenciesMax);
+    r::uint256 after;
+    std::uint64_t page = 0;
+    if (auto marker = marker_field(ctx.params, false)) {
+        std::tie(after, page) = *marker;
+        if (!on_owner_dir_page(ctx, owner, after, page)) fail(r::RpcInvalidParams);
+    }
     std::set<r::Currency> send, receive;
-    for_each_after(ctx, r::keylet::ownerDir(owner), r::uint256{}, 0, UINT32_MAX, [&](std::shared_ptr<r::SLE const> const& sle) {
-        if (!sle || sle->getType() != r::ltRIPPLE_STATE) return false;
+    std::uint32_t count = 0;
+    std::shared_ptr<r::SLE const> last;
+    // limit + 1 entries: the one past the limit only shows that more remain.
+    for_each_after(ctx, r::keylet::ownerDir(owner), after, page, limit + 1, [&](std::shared_ptr<r::SLE const> const& sle) {
+        if (!sle) return false;
+        if (++count > limit) return true;
+        if (count == limit) last = sle;
+        if (sle->getType() != r::ltRIPPLE_STATE) return true;
         auto low = sle->getFieldAmount(r::sfLowLimit), high = sle->getFieldAmount(r::sfHighLimit);
         bool lower = low.getIssuer() == owner;
         auto balance = sle->getFieldAmount(r::sfBalance);
         if (!lower) balance.negate();
-        auto limit = lower ? low : high, peer = lower ? high : low;
-        if (balance < limit) receive.insert(balance.get<r::Issue>().currency);
+        auto own = lower ? low : high, peer = lower ? high : low;
+        if (balance < own) receive.insert(balance.get<r::Issue>().currency);
         if (-balance < peer) send.insert(balance.get<r::Issue>().currency);
-        return false;
+        return true;
     });
     send.erase(r::badCurrency()); receive.erase(r::badCurrency());
     auto result = ctx.base();
+    if (count == limit + 1 && last) {
+        result["limit"] = limit;
+        result["marker"] = hex_key(last->key()) + "," + std::to_string(owner_dir_page(ctx, *last, owner).value_or(0));
+    }
     result["send_currencies"] = Json::array(); result["receive_currencies"] = Json::array();
     for (auto const& c : send) result["send_currencies"].push_back(r::to_string(c));
     for (auto const& c : receive) result["receive_currencies"].push_back(r::to_string(c));
@@ -272,15 +396,15 @@ Json account_currencies(Context const& ctx) {
 
 Json account_nfts(Context const& ctx) {
     auto const& p = ctx.params;
-    auto owner = owner_of(ctx, "account", true);
+    // xrpld 3.5.0's spec: the account (accountId: a malformed one actMalformed alone), limit and
+    // marker before the ledger lookup and the account not found.
+    spec_checks("account_nfts", p);
+    auto owner = owner_of(ctx);
     if (!ctx.read(r::keylet::account(owner))) fail(r::RpcActNotFound);
     auto limit = limit_field(p, 20, 100, 400);
     r::uint256 marker;
     bool marker_set = p.contains("marker");
-    if (marker_set) {
-        if (!p.at("marker").is_string()) fail(r::RpcInvalidParams, "Invalid field 'marker', not string.");
-        if (!marker.parseHex(p.at("marker").get<std::string>())) fail(r::RpcInvalidParams, "Invalid field 'marker'.");
-    }
+    if (marker_set) (void)marker.parseHex(p.at("marker").get_ref<std::string const&>());  // checked by spec_checks
     auto first = r::keylet::nftokenPage(r::keylet::nftokenPageMin(owner), marker);
     auto last = r::keylet::nftokenPageMax(owner);
     auto cp = ctx.read({r::ltNFTOKEN_PAGE, successor(ctx, first.key, last.key.next()).value_or(last.key)});
@@ -348,7 +472,8 @@ Json account_objects(Context const& ctx) {
             {"nft_page", r::ltNFTOKEN_PAGE}, {"payment_channel", r::ltPAYCHAN}, {"state", r::ltRIPPLE_STATE},
             {"xchain_owned_claim_id", r::ltXCHAIN_OWNED_CLAIM_ID}, {"xchain_owned_create_account_claim_id", r::ltXCHAIN_OWNED_CREATE_ACCOUNT_CLAIM_ID},
             {"bridge", r::ltBRIDGE}, {"mpt_issuance", r::ltMPTOKEN_ISSUANCE}, {"mptoken", r::ltMPTOKEN},
-            {"permissioned_domain", r::ltPERMISSIONED_DOMAIN}, {"vault", r::ltVAULT}, {"sponsorship", r::ltSPONSORSHIP}};
+            {"permissioned_domain", r::ltPERMISSIONED_DOMAIN}, {"vault", r::ltVAULT}, {"sponsorship", r::ltSPONSORSHIP},
+            {"transaction_proposal", r::ltTRANSACTION_PROPOSAL}};  // xrpld 3.5.0 added it: it blocks AccountDelete
         filter.emplace();
         for (auto const& [name, type] : blockers) {
             if (p.contains("type") && (!p.at("type").is_string() || p.at("type").get<std::string>() != name)) continue;
@@ -454,6 +579,7 @@ Json account_objects(Context const& ctx) {
 }
 
 std::optional<r::LedgerEntryType> entry_type(Json const& p) { return entry_type_of(p); }
+void check_owner(std::string const& method, Json const& params) { spec_checks(method, params); }
 bool is_owner_method(std::string const& method) {
     static std::set<std::string> const names{"account_lines", "account_offers", "account_channels", "account_currencies", "account_nfts", "account_objects"};
     return names.contains(method);

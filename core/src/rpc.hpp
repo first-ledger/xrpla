@@ -129,6 +129,9 @@ std::uint64_t start_hint(r::SLE const&, r::AccountID const&);
 std::optional<r::uint256> successor(Context const&, r::uint256 const& key, r::uint256 const& end);
 Json owner_methods(Context const&, std::string const& method);
 bool is_owner_method(std::string const& method);
+// xrpld 3.5.0's rpc-spec checks for account_lines, _offers, _channels, _currencies and _nfts:
+// made after the ledger fields' syntax and before the ledger is looked up.
+void check_owner(std::string const& method, Json const& params);
 // A `type` filter as rippled reads it: the canonical entry name (any case) or its RPC name.
 std::optional<r::LedgerEntryType> entry_type(Json const& params);
 // rpc_entry.cpp: ledger_entry. The selector check comes before the ledger is looked up, as in xrpld.

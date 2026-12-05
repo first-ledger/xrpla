@@ -27,7 +27,7 @@ package: `sudo apt install ./xrpla_VERSION_amd64.deb`.
 ## Build with Docker
 
 The build image pins the official XRPL build environment (GCC 15) and all dependencies
-(libxrpl 3.4.1, RocksDB 10.5.1); it runs the test suite as part of the build.
+(libxrpl 3.5.0, RocksDB 10.5.1); it runs the test suite as part of the build.
 
 ```sh
 git clone https://github.com/first-ledger/xrpla.git && cd xrpla

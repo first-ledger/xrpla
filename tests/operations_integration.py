@@ -47,8 +47,21 @@ class WebSocket:
     @staticmethod
     def frame(text):
         data = text.encode(); mask = os.urandom(4)
-        header = bytes([0x81, 0x80 | len(data)]) if len(data) < 126 else bytes([0x81, 0xfe]) + struct.pack('>H', len(data))
-        return header + mask + bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+        header = (bytes([0x81, 0x80 | len(data)]) if len(data) < 126 else bytes([0x81, 0xfe]) + struct.pack('>H', len(data)) if len(data) < 65536
+                  else bytes([0x81, 0xff]) + struct.pack('>Q', len(data)))
+        whole = (len(data) + 3) // 4
+        masked = (int.from_bytes(data.ljust(whole * 4, b'\0'), 'big') ^ int.from_bytes(mask * whole, 'big')).to_bytes(whole * 4, 'big')[:len(data)]
+        return header + mask + masked
+
+    def receive_close(self):
+        """The close code of the close frame the server sends, the messages before it skipped."""
+        while True:
+            first, length = self.read(2)
+            length &= 127
+            if length == 126: length = struct.unpack('>H', self.read(2))[0]
+            elif length == 127: length = struct.unpack('>Q', self.read(8))[0]
+            payload = self.read(length)
+            if first & 15 == 8: return struct.unpack('>H', payload[:2])[0]
 
     def receive(self):
         # A large message comes in fragments: a text frame, then continuations up to the last (FIN).
@@ -864,6 +877,126 @@ class Operations(unittest.TestCase):
         self.assertEqual((answer['id'], answer['error'], answer['request']), (4, 'invalidParams', {'id': 4, 'method': 'ledger', 'ledger_index': 'abc'}))
         ws.sock.sendall(ws.frame('{"id": 5, "command": "ping", "id": 6}'))
         self.assertEqual(ws.receive(), {'type': 'error', 'error': 'jsonInvalid', 'value': '{"id": 5, "command": "ping", "id": 6}'})
+
+    def test_request_size_limits(self):
+        # xrpld 3.5.0's kMaxRequestSize, 1,000,000 bytes: a larger WebSocket message closes the
+        # session with 1009 (message too big) and no reply (BaseWSPeer's read_message_max), a
+        # larger HTTP body is a 400. 3.4.1-era XRPLA read 64 KiB at most.
+        port = self.serve()
+        ws = WebSocket(port); self.addCleanup(ws.sock.close); ws.sock.settimeout(30)
+        ws.send({'id': 1, 'command': 'ledger_range', 'pad': 'x' * 900_000})
+        self.assertEqual(ws.receive()['result']['ledger_index_max'], 65538)
+        # jsonInvalid echoes the first 256 bytes since 3.5.0, a character across byte 256 left out whole.
+        bad = '{' + 'a' * 400
+        ws.sock.sendall(ws.frame(bad))
+        self.assertEqual(ws.receive(), {'type': 'error', 'error': 'jsonInvalid', 'value': bad[:256]})
+        ws.sock.sendall(ws.frame('{' + 'a' * 254 + 'é' + 'b' * 10))  # bytes 255 and 256
+        self.assertEqual(ws.receive()['value'], '{' + 'a' * 254)
+        ws.sock.sendall(ws.frame(json.dumps({'id': 2, 'command': 'ping', 'pad': 'x' * 1_000_001})))
+        self.assertEqual(ws.receive_close(), 1009)
+        self.assertEqual(self.raw_post(port, '{"method": "ping", "params": [{"pad": "' + 'x' * 1_000_000 + '"}]}'), (400, 'Unable to parse request: \r\n'))
+        status, text = self.raw_post(port, {'method': 'ledger_range', 'params': [{'pad': 'x' * 100_000}]})
+        self.assertEqual((status, json.loads(text)['result']['status']), (200, 'success'))
+
+    def test_subscribe_errors_as_xrpld(self):
+        # xrpld 3.5.0's Subscribe.cpp and Unsubscribe.cpp for a public client, part by part; the
+        # streams, accounts_proposed and the account_history_tx_stream this server does not serve
+        # answered as noted.
+        port = self.serve()
+        ws = WebSocket(port); self.addCleanup(ws.sock.close); ws.sock.settimeout(60)
+        def ask(**request):
+            ws.send({'id': 1, 'command': request.pop('command', 'subscribe'), **request}); return ws.receive()
+        a = 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh'; mpt = '00000001' + 'AB' * 20
+        for field in ('accounts', 'accounts_proposed', 'mpt_issuances'):
+            for value in (None, 1, 1.5, '', True, {}):
+                self.assertEqual(ask(**{field: value})['error'], 'invalidParams', (field, value))
+        self.assertEqual(ask(accounts=[])['error'], 'actMalformed')
+        self.assertEqual(ask(accounts=['x'])['error'], 'actMalformed')
+        # mpt_issuances (new in 3.5.0, parseMPTIssuanceIDs): every entry an issuance ID, or none.
+        for bad in ([], [1], ['not-an-mpt-issuance-id'], ['0123456789ABCDEF'], [mpt, 'zz']):
+            self.assertEqual(ask(mpt_issuances=bad)['error'], 'invalidParams', bad)
+            self.assertEqual(ask(command='unsubscribe', mpt_issuances=bad)['error'], 'invalidParams', bad)
+        self.assertEqual(ask(mpt_issuances=[mpt])['status'], 'success')
+        self.assertEqual(ask(command='unsubscribe', mpt_issuances=[mpt])['status'], 'success')
+        self.assertEqual(ask(url='http://x')['error'], 'noPermission')
+        self.assertEqual(ask(command='unsubscribe', url='http://x')['error'], 'noPermission')
+        self.assertEqual(ask(streams=['peer_status'])['error'], 'noPermission')
+        self.assertEqual(ask(streams=['server'])['error'], 'malformedStream')  # not served here
+        self.assertEqual(ask(command='unsubscribe', streams=['server', 'validations', 'peer_status'])['status'], 'success')
+        self.assertEqual(ask(command='unsubscribe', streams=['book_changes'])['error'], 'malformedStream')  # Unsubscribe.cpp knows none
+        # account_history_tx_stream: an admin's since 3.5.0; unsubscribe still reads it.
+        self.assertEqual(ask(account_history_tx_stream={'account': a})['error'], 'noPermission')
+        self.assertEqual(ask(command='unsubscribe', account_history_tx_stream={'account': a})['status'], 'success')
+        self.assertEqual(ask(command='unsubscribe', account_history_tx_stream={'account': 'x'})['error'], 'invalidParams')
+        self.assertEqual(ask(command='unsubscribe', account_history_tx_stream={'account': a, 'stop_history_tx_only': 1})['error'], 'invalidParams')
+        self.assertEqual(ask(accounts_proposed=[a])['error'], 'notSupported')
+        self.assertEqual(ask()['status'], 'success')
+        self.assertEqual(ask(command='unsubscribe')['status'], 'success')
+        self.assertEqual(ask(books=[])['status'], 'success')
+        usd = {'currency': 'USD', 'issuer': a}; xrp = {'currency': 'XRP'}
+        for books, code in [
+                ([{'taker_pays': xrp}], 'invalidParams'),
+                ([{'taker_pays': 'XRP', 'taker_gets': usd}], 'invalidParams'),
+                ([{'taker_pays': {}, 'taker_gets': usd}], 'srcCurMalformed'),
+                ([{'taker_pays': {'currency': 'USD'}, 'taker_gets': xrp}], 'srcIsrMalformed'),
+                ([{'taker_pays': xrp, 'taker_gets': {'currency': 1}}], 'dstAmtMalformed'),
+                ([{'taker_pays': xrp, 'taker_gets': {'currency': 'XRP', 'issuer': a}}], 'dstIsrMalformed'),
+                ([{'taker_pays': {'mpt_issuance_id': mpt, 'currency': 'USD'}, 'taker_gets': xrp}], 'invalidParams'),
+                ([{'taker_pays': {'mpt_issuance_id': 'zz'}, 'taker_gets': xrp}], 'srcCurMalformed'),
+                ([{'taker_pays': xrp, 'taker_gets': xrp}], 'badMarket'),
+                ([{'taker_pays': xrp, 'taker_gets': usd, 'taker': 1}], 'actMalformed'),
+                ([{'taker_pays': xrp, 'taker_gets': usd, 'domain': 'zz'}], 'domainMalformed'),
+                # Since 3.5.0 a malformed entry refuses the request before any book is subscribed.
+                ([{'taker_pays': xrp, 'taker_gets': usd}, {'taker_pays': xrp}], 'invalidParams')]:
+            self.assertEqual(ask(books=books)['error'], code, books)
+        # Book snapshots: at most 100 pages a request (kMaxSubscribeBookSnapshots), `both` two.
+        many = [{'taker_pays': xrp, 'taker_gets': {'currency': f'C{i:02X}', 'issuer': a}, 'snapshot': True} for i in range(101)]
+        answer = ask(books=many)
+        self.assertEqual((answer['error'], answer['error_message']), ('invalidParams', 'Too many book snapshots in one request.'))
+        both = [dict(book, both=True) for book in many[:51]]
+        self.assertEqual(ask(books=both)['error_message'], 'Too many book snapshots in one request.')
+        self.assertEqual(ask(books=both[:50])['status'], 'success')
+        # Over HTTP, with no session: invalidParams, or noPermission with a url.
+        for method in ('subscribe', 'unsubscribe'):
+            self.assertEqual(self.post(port, method, {'streams': ['ledger']})['error'], 'invalidParams')
+            self.assertEqual(self.post(port, method, {'url': 'http://127.0.0.1:1/'})['error'], 'noPermission')
+        # The parts read before the one refused stay applied, as xrpld leaves them: the ledger stream.
+        ws.send({'id': 2, 'command': 'subscribe', 'streams': ['ledger'], 'account_history_tx_stream': {'account': a}})
+        self.assertEqual(ws.receive()['error'], 'noPermission')
+        self.fetch('65536-65539'); self.build()
+        event = ws.receive()
+        self.assertEqual((event['type'], event['ledger_index']), ('ledgerClosed', 65539))
+
+    def test_subscription_cap(self):
+        # xrpld 3.5.0's kMaxSubscriptionsPerConnection: 100,000 accounts, books (`both` two) and MPT
+        # issuances together a connection; one held already is not counted again.
+        import hashlib
+        alphabet = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz'
+        def address(n):
+            body = b'\x00' + n.to_bytes(20, 'big')
+            data = int.from_bytes(body + hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4], 'big')
+            text = ''
+            while data: data, rest = divmod(data, 58); text = alphabet[rest] + text
+            return 'r' + text
+        accounts = [address(n) for n in range(1 << 152, (1 << 152) + 100_000)]
+        port = self.serve()
+        ws = WebSocket(port); self.addCleanup(ws.sock.close); ws.sock.settimeout(120)
+        for i in range(4):  # each request under the 1,000,000 bytes a message may have
+            ws.send({'id': i, 'command': 'subscribe', 'accounts': accounts[i * 25_000:(i + 1) * 25_000]})
+            self.assertEqual(ws.receive()['status'], 'success')
+        ws.send({'id': 9, 'command': 'subscribe', 'accounts': accounts[:10]})
+        self.assertEqual(ws.receive()['status'], 'success')
+        book = {'taker_pays': {'currency': 'XRP'}, 'taker_gets': {'currency': 'USD', 'issuer': accounts[0]}}
+        for request in ({'mpt_issuances': ['00000001' + 'AB' * 20]}, {'books': [book]}, {'accounts': [address((1 << 152) + 200_000)]}):
+            ws.send({'id': 10, 'command': 'subscribe', **request})
+            answer = ws.receive()
+            self.assertEqual((answer['error'], answer['error_message']), ('invalidParams', 'Too many subscriptions for this connection.'), request)
+        ws.send({'id': 11, 'command': 'unsubscribe', 'accounts': accounts[:2]})
+        self.assertEqual(ws.receive()['status'], 'success')
+        ws.send({'id': 12, 'command': 'subscribe', 'books': [dict(book, both=True)]})
+        self.assertEqual(ws.receive()['status'], 'success')  # two: exactly at the cap
+        ws.send({'id': 13, 'command': 'subscribe', 'books': [dict(book, both=True)]})
+        self.assertEqual(ws.receive()['status'], 'success')  # held already
 
     def test_websocket_requests_are_answered_as_each_is_ready(self):
         # A session's requests run alongside each other and are answered by id as each is ready:
