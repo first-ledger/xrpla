@@ -1,9 +1,8 @@
 FROM ubuntu:24.04
 # From 3.4.0 the xrpld packages are published at packages.xrplf.org; the release notes give
-# each package's SHA-256 (https://github.com/XRPLF/rippled/releases/tag/3.4.0). 3.4.1's notes
-# list none: this is the repository's own checksum for 3.4.1-2, the build of the published source.
-ARG XRPLD_VERSION=3.4.1-2
-ARG XRPLD_SHA256=1e093bfbcb3fed0c3815161100740a16f35473add08c8e5aba5f5f0008d14c1f
+# each package's SHA-256 (https://xrpl.org/blog/2026/xrpld-3.5.0).
+ARG XRPLD_VERSION=3.5.0-1
+ARG XRPLD_SHA256=4b0b5a2782f1edb254cc46b889a26d629d619283b9a7aa8787d8266515e3cb2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 && \
     curl -fL --retry 3 https://packages.xrplf.org/repository/deb-stable/pool/x/xrpld/xrpld_${XRPLD_VERSION}_amd64.deb -o /tmp/xrpld.deb && \
     echo "${XRPLD_SHA256}  /tmp/xrpld.deb" | sha256sum -c - && \

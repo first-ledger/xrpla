@@ -50,12 +50,12 @@ TIMEOUT = 300
 # account_mptokens entries checked one by one against state (without --scan-state) per holder.
 MPT_STATE_CHECKS = 32
 ALPHABET = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz'
-# Every STAccount field xrpld 3.4.1 defines (include/xrpl/protocol/detail/sfields.macro, type
+# Every STAccount field xrpld 3.5.0 defines (include/xrpl/protocol/detail/sfields.macro, type
 # ACCOUNT): TxMeta::getAffectedAccounts adds each one it finds at the top of a node's fields.
 ACCOUNT_FIELDS = {'Account', 'Owner', 'Destination', 'Issuer', 'Authorize', 'Unauthorize', 'RegularKey', 'NFTokenMinter',
                   'EmitCallback', 'Holder', 'Delegate', 'OtherChainSource', 'OtherChainDestination', 'AttestationSignerAccount',
                   'AttestationRewardAccount', 'LockingChainDoor', 'IssuingChainDoor', 'Subject', 'Borrower', 'Counterparty',
-                  'Sponsor', 'HighSponsor', 'LowSponsor', 'CounterpartySponsor', 'Sponsee'}
+                  'Sponsor', 'HighSponsor', 'LowSponsor', 'CounterpartySponsor', 'Sponsee', 'SigningFor'}
 # The amounts whose issuer it adds (when not zero), and MPTokenIssuanceID's issuer.
 ISSUER_AMOUNTS = {'LowLimit', 'HighLimit', 'TakerPays', 'TakerGets'}
 ZERO_ACCOUNT = 'rrrrrrrrrrrrrrrrrrrrrhoLvTp'
@@ -91,7 +91,7 @@ def mpt_issuer(issuance_id):
 
 def affected_accounts(meta):
     """The accounts xrpld indexes a transaction under: TxMeta::getAffectedAccounts
-    (src/libxrpl/protocol/TxMeta.cpp, 3.4.1) on the JSON metadata. For each affected node it reads
+    (src/libxrpl/protocol/TxMeta.cpp, 3.4.1 and 3.5.0) on the JSON metadata. For each affected node it reads
     NewFields (a CreatedNode) or FinalFields (otherwise; a node without them adds nothing), and
     of their top-level fields takes every STAccount, the issuer of LowLimit, HighLimit,
     TakerPays and TakerGets when not zero (an MPT amount's is its issuance's issuer), and the

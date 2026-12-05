@@ -183,7 +183,8 @@ Json deposit_authorized(Context const& ctx) {
             r::uint256 id;
             if (!item.is_string() || !id.parseHex(item.get<std::string>()))
                 fail(r::RpcInvalidParams, "Invalid field 'credentials', not an array of CredentialID(hash256).");
-            auto credential = ctx.read(r::keylet::credential(id));
+            // xrpld 3.5.0: a zero ID ("0" or 64 zeros) names no credential and is not looked up.
+            auto credential = id.isZero() ? nullptr : ctx.read(r::keylet::credential(id));
             if (!credential) fail_into(ctx.base(), r::RpcBadCredentials, "credentials don't exist");
             if (!credential->isFlag(r::lsfAccepted)) fail_into(ctx.base(), r::RpcBadCredentials, "credentials aren't accepted");
             auto expiration = credential->isFieldPresent(r::sfExpiration) ? credential->getFieldU32(r::sfExpiration) : UINT32_MAX;
@@ -355,8 +356,8 @@ Json transaction_entry(Context const& ctx) {
     // ledger (one named "current" or "" is forwarded or refused before this handler), but names a
     // default (none given) where xrpld takes the open one.
     if (!p.contains("ledger_hash") && !p.contains("ledger_index") && !p.contains("ledger")) error("notYetImplemented");
-    // xrpld reads the hash with asString, which throws for an array or object: a bare internal error.
-    if (p.at("tx_hash").is_array() || p.at("tx_hash").is_object()) fail(r::RpcInternal);
+    // As xrpld 3.5.0 (TxHashConverter, rpc-spec 0.1.28): anything but a hex hash, an array or an
+    // object included (3.4.1's asString threw for those: internal), is malformedRequest.
     r::uint256 id;
     if (!p.at("tx_hash").is_string() || !id.parseHex(p.at("tx_hash").get<std::string>())) error("malformedRequest");
     auto tx = ctx.store.transaction(raw(id), true);
@@ -468,50 +469,111 @@ Json book_changes(Context const& ctx) {
             {"ledger_time", ctx.header.close_time}, {"changes", changes}};
 }
 
+// xrpld 3.5.0's parseAccountMarker (RPCHelpers.cpp): "KEY,PAGE", KEY 64 hex digits (or "0", which
+// parseHex reads as zero), PAGE a decimal page number, a leading '+' allowed and anything after a
+// second comma ignored.
+std::optional<std::pair<r::uint256, std::uint64_t>> account_marker(std::string_view text) {
+    auto comma = text.find(',');
+    if (comma == std::string_view::npos) return std::nullopt;
+    r::uint256 key;
+    if (!key.parseHex(text.substr(0, comma))) return std::nullopt;
+    auto hint = text.substr(comma + 1);
+    hint = hint.substr(0, hint.find(','));
+    if (hint.starts_with('+')) hint.remove_prefix(1);
+    std::uint64_t page = 0;
+    auto [end, ec] = std::from_chars(hint.data(), hint.data() + hint.size(), page);
+    if (ec != std::errc{} || end != hint.data() + hint.size()) return std::nullopt;
+    return std::pair{key, page};
+}
+// xrpld 3.5.0's isOnOwnerDirPage: the owner directory's page `page` lists `key`.
+bool on_owner_page(Context const& ctx, r::AccountID const& owner, r::uint256 const& key, std::uint64_t page) {
+    auto dir = ctx.read(r::keylet::page(r::keylet::ownerDir(owner), page));
+    if (!dir) return false;
+    auto const& indexes = dir->getFieldV256(r::sfIndexes);
+    return std::find(indexes.begin(), indexes.end(), key) != indexes.end();
+}
+// xrpld 3.5.0's getOwnerDirPage: the owner directory page holding the entry, its start hint's page
+// tried first, then that of each node field it has (kOwnerDirNodeFields); 0 if none does.
+std::uint64_t owner_dir_page(Context const& ctx, r::SLE const& sle, r::AccountID const& owner) {
+    static r::SField const* const fields[] = {&r::sfOwnerNode, &r::sfLowNode, &r::sfHighNode, &r::sfDestinationNode, &r::sfIssuerNode,
+                                              &r::sfSubjectNode, &r::sfSponseeNode, &r::sfLoanBrokerNode, &r::sfVaultNode};
+    auto hint = start_hint(sle, owner);
+    if (on_owner_page(ctx, owner, sle.key(), hint)) return hint;
+    for (auto const* field : fields) {
+        if (!sle.isFieldPresent(*field)) continue;
+        auto page = sle.getFieldU64(*field);
+        if (page != hint && on_owner_page(ctx, owner, sle.key(), page)) return page;
+    }
+    return 0;
+}
+// xrpld 3.5.0's noripple_check (NoRippleCheck.cpp), paginated: its request checks are
+// check_noripple's, made before the ledger is looked up. A page inspects at most 10,000 owner
+// directory entries (kNoRippleCheckMaxEntries) and reports at most `limit` problems; one cut short
+// carries `limit` and a marker naming the last entry inspected. The account-level DefaultRipple
+// problem is on the first page only, and each page numbers its transactions from the account's
+// Sequence. `transactions` is in successful answers only.
 Json noripple_check(Context const& ctx) {
+    constexpr std::size_t kMaxEntries = 10'000;
     auto const& p = ctx.params;
     check_noripple(p, ctx.version);
+    auto owner = *r::parseBase58<r::AccountID>(p.at("account").get<std::string>());
     bool gateway = p.at("role") == "gateway";
     auto count_limit = limit_field(p, 10, 300, 400);
+    std::optional<std::pair<r::uint256, std::uint64_t>> marker;
+    if (p.contains("marker")) marker = account_marker(p.at("marker").get<std::string>());
     bool with_transactions = loose_boolean(p, "transactions");
-    // xrpld parses the account only once the ledger is found: malformed, it is refused on top of
-    // the ledger's fields (and the empty transactions list it has added by then).
-    auto owner = r::parseBase58<r::AccountID>(p.at("account").get<std::string>());
-    if (!owner) {
-        auto so_far = ctx.base();
-        if (with_transactions) so_far["transactions"] = Json::array();
-        fail_into(so_far, r::RpcActMalformed);
-    }
-    auto root = ctx.read(r::keylet::account(*owner));
+    auto root = ctx.read(r::keylet::account(owner));
     if (!root) fail(r::RpcActNotFound);
+    // A marker whose page hint does not name the page holding its entry (or whose entry is gone).
+    if (marker && !on_owner_page(ctx, owner, marker->first, marker->second)) fail(r::RpcInvalidParams);
     std::uint32_t sequence = root->getFieldU32(r::sfSequence);
     auto fee = base_fee(ctx);
-    auto result = ctx.base();
     Json problems = Json::array(), transactions = Json::array();
-    auto fill = [&](Json tx) { tx["Sequence"] = sequence++; tx["Account"] = r::toBase58(*owner); tx["Fee"] = fee; transactions.push_back(tx); };
-    bool default_ripple = root->isFlag(r::lsfDefaultRipple);
-    if (default_ripple && !gateway)
-        problems.push_back("You appear to have set your default ripple flag even though you are not a gateway. This is not recommended unless you are experimenting");
-    else if (gateway && !default_ripple) {
-        problems.push_back("You should immediately set your default ripple flag");
-        if (with_transactions) fill({{"TransactionType", "AccountSet"}, {"SetFlag", 8}});
+    auto fill = [&](Json tx) { tx["Sequence"] = sequence++; tx["Account"] = r::toBase58(owner); tx["Fee"] = fee; transactions.push_back(tx); };
+    if (!marker) {
+        bool default_ripple = root->isFlag(r::lsfDefaultRipple);
+        if (default_ripple && !gateway)
+            problems.push_back("You appear to have set your default ripple flag even though you are not a gateway. This is not recommended unless you are experimenting");
+        else if (gateway && !default_ripple) {
+            problems.push_back("You should immediately set your default ripple flag");
+            if (with_transactions) fill({{"TransactionType", "AccountSet"}, {"SetFlag", 8}});
+        }
     }
-    for_each_after(ctx, r::keylet::ownerDir(*owner), r::uint256{}, 0, count_limit, [&](std::shared_ptr<r::SLE const> const& item) {
-        if (!item || item->getType() != r::ltRIPPLE_STATE) return false;
-        bool low = *owner == item->getFieldAmount(r::sfLowLimit).getIssuer();
+    auto directory = r::keylet::ownerDir(owner);
+    auto [after, page] = marker.value_or(std::pair{r::uint256{}, std::uint64_t{0}});
+    std::size_t entries = 0;
+    std::uint32_t found = 0;
+    std::shared_ptr<r::SLE const> last;
+    bool more = false;
+    // The walk below counts one item (the first not inspected) toward its limit of one, so name
+    // the window it will likely read here.
+    ctx.plan_directory(directory, page, count_limit);
+    for_each_after(ctx, directory, after, page, 1, [&](std::shared_ptr<r::SLE const> const& item) {
+        if (found == count_limit || entries == kMaxEntries) { more = true; return true; }
+        if (!item) return false;  // xrpld: UNREACHABLE, not counted
+        ++entries; last = item;
+        if (item->getType() != r::ltRIPPLE_STATE) return false;
+        bool low = owner == item->getFieldAmount(r::sfLowLimit).getIssuer();
         bool no_ripple = item->isFlag(low ? r::lsfLowNoRipple : r::lsfHighNoRipple);
-        std::string problem;
-        if (no_ripple && gateway) problem = "You should clear the no ripple flag on your ";
-        else if (!gateway && !no_ripple) problem = "You should probably set the no ripple flag on your ";
+        char const* action;
+        if (no_ripple && gateway) action = "clear";
+        else if (!gateway && !no_ripple) action = "probably set";
         else return false;
         auto peer_limit = item->getFieldAmount(low ? r::sfHighLimit : r::sfLowLimit);
-        problems.push_back(problem + r::to_string(peer_limit.get<r::Issue>().currency) + " line to " + r::toBase58(peer_limit.getIssuer()));
         auto amount = item->getFieldAmount(low ? r::sfLowLimit : r::sfHighLimit);
         amount.setIssue(r::Issue{amount.get<r::Issue>().currency, peer_limit.getIssuer()});
+        ++found;
+        problems.push_back(std::string("You should ") + action + " the no ripple flag on your " + r::to_string(peer_limit.get<r::Issue>().currency) +
+                           " line to " + r::toBase58(peer_limit.getIssuer()));
         if (with_transactions) fill({{"TransactionType", "TrustSet"}, {"LimitAmount", json(amount)}, {"Flags", no_ripple ? r::tfClearNoRipple : r::tfSetNoRipple}});
-        return true;
+        return false;
     });
+    auto result = ctx.base();
     result["problems"] = problems;
+    if (more && last) {
+        result["limit"] = count_limit;
+        result["marker"] = r::to_string(last->key()) + "," + std::to_string(owner_dir_page(ctx, *last, owner));
+    }
     if (with_transactions) result["transactions"] = transactions;
     return result;
 }
@@ -567,15 +629,22 @@ bool lp_tokens_transferable(Context const& ctx, r::AccountID const& holder, r::S
     return amm && check((*amm)[r::sfAsset]) && check((*amm)[r::sfAsset2]);
 }
 void check_noripple(Json const& p, unsigned version) {
-    // xrpld 3.4.1's noripple_check checks these before it looks up the ledger, in this order: the
-    // account and role present, the account a string, the role "gateway" or "user" (any value read
-    // as a string), the limit, and in API v2 `transactions` a boolean.
+    // xrpld 3.5.0's noripple_check checks these before it looks up the ledger, in this order: the
+    // account present, a string and an address (actMalformed alone, without the ledger's fields
+    // 3.4.1 had it on), the role present, a string and "gateway" or "user", the limit, the marker
+    // a string and "KEY,PAGE", and in API v2 `transactions` a boolean.
     if (!p.contains("account")) fail(r::RpcInvalidParams, "Missing field 'account'.");
-    if (!p.contains("role")) fail(r::RpcInvalidParams, "Missing field 'role'.");
     if (!p.at("account").is_string()) fail(r::RpcInvalidParams, "Invalid field 'account'.");
+    if (!r::parseBase58<r::AccountID>(p.at("account").get<std::string>())) fail(r::RpcActMalformed);
+    if (!p.contains("role")) fail(r::RpcInvalidParams, "Missing field 'role'.");
     auto const& role = p.at("role");
+    if (!role.is_string()) fail(r::RpcInvalidParams, "Invalid field 'role', not string.");
     if (role != "gateway" && role != "user") fail(r::RpcInvalidParams, "Invalid field 'role'.");
     (void)limit_field(p, 10, 300, 400);
+    if (p.contains("marker")) {
+        if (!p.at("marker").is_string()) fail(r::RpcInvalidParams, "Invalid field 'marker', not string.");
+        if (!account_marker(p.at("marker").get<std::string>())) fail(r::RpcInvalidParams, "Invalid field 'marker'.");
+    }
     if (version > 1 && p.contains("transactions") && !p.at("transactions").is_boolean()) fail(r::RpcInvalidParams, "Invalid field 'transactions'.");
 }
 void check_more(std::string const& method, Json const& p) {

@@ -30,6 +30,8 @@ namespace {
 // the close time at which an amendment not yet enabled gained a majority.
 Json feature(Context const& ctx) {
     auto const& p = ctx.params;
+    // `vetoed` is admin-only: xrpld 3.5.0 refuses a non-boolean one with invalidParams only after
+    // the admin check, so a public caller gets noPermission whatever its value.
     if (p.contains("vetoed")) fail(r::RpcNoPermission, "The admin portion of feature API is not available through this archive API.");
     std::optional<std::string> wanted;
     if (p.contains("feature")) {

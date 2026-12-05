@@ -1,4 +1,4 @@
-// ledger_entry as xrpld 3.3.0 answers it (src/xrpld/rpc/handlers/ledger/LedgerEntry.cpp): one
+// ledger_entry as xrpld 3.5.0 answers it (src/xrpld/rpc/handlers/ledger/LedgerEntry.cpp): one
 // selector per request (each ledger entry type's RPC name, plus index, account_root and
 // ripple_state), parsed and refused as xrpld does, and the entry's type checked against the
 // selector's. With Clio's include_deleted, an entry deleted at or before the ledger is
@@ -156,7 +156,37 @@ std::map<std::string, Parser> const& parsers() {
             }
             return fixed(r::keylet::skip(), v, field);
         };
-        for (auto name : {"check", "nft_offer", "nft_page", "payment_channel", "signer_list"}) t[name] = hex_only;
+        t["nft_page"] = hex_only;
+        // xrpld 3.5.0 (PR 6319) also names a check, an NFT offer, a payment channel and a signer
+        // list by their fields, as an object; anything else is still their key, and refused as
+        // "hex string or object" (3.4.1 named only "hex string").
+        t["check"] = [](Json const& v, Json const&, std::string const& field) {
+            if (!v.is_object()) return object_id(v, field);
+            auto owner = required_account(v, "account", "malformedAddress");
+            return r::keylet::check(owner, r::SeqProxy::rawSequence(required_uint32(v, "seq", "malformedRequest"))).key;
+        };
+        t["nft_offer"] = [](Json const& v, Json const&, std::string const& field) {
+            if (!v.is_object()) return object_id(v, field);
+            auto owner = required_account(v, "owner", "malformedOwner");
+            return r::keylet::nftokenOffer(owner, r::SeqProxy::rawSequence(required_uint32(v, "seq", "malformedRequest"))).key;
+        };
+        t["payment_channel"] = [](Json const& v, Json const&, std::string const& field) {
+            if (!v.is_object()) return object_id(v, field);
+            auto source = required_account(v, "account", "malformedAddress");
+            auto destination = required_account(v, "destination", "malformedAddress");
+            return r::keylet::payChannel(source, destination, r::SeqProxy::rawSequence(required_uint32(v, "seq", "malformedRequest"))).key;
+        };
+        t["signer_list"] = [](Json const& v, Json const&, std::string const& field) {
+            if (!v.is_object()) return object_id(v, field);
+            return r::keylet::signerList(required_account(v, "account", "malformedAddress")).key;
+        };
+        // TransactionProposal (new in libxrpl 3.5.0): its target account and the ticket it was
+        // built against; anything but an object must be its key ("hex string").
+        t["transaction_proposal"] = [](Json const& v, Json const&, std::string const& field) {
+            if (!v.is_object()) return object_id(v, field, "hex string");
+            auto target = required_account(v, "account", "malformedAddress");
+            return r::keylet::txProposal(target, required_uint32(v, "ticket_seq", "malformedRequest")).key;
+        };
         t["did"] = [](Json const& v, Json const&, std::string const& field) {
             auto id = account_id(v);
             if (!id) invalid_field("malformedAddress", field, "AccountID");

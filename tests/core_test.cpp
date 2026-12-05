@@ -1061,3 +1061,145 @@ TEST(Rpc, AccountObjectsFilterBySponsorship) {
     EXPECT_EQ(owned_objects(objects, with({{"deletion_blockers_only", true}})), Json::array({"NFTokenPage", "Check", "RippleState", "Sponsorship"}));
     EXPECT_EQ(owned_objects(objects, with({{"deletion_blockers_only", true}, {"type", "sponsorship"}})), Json::array({"Sponsorship"}));
 }
+
+namespace {
+// An owner method over `objects` at ledger 100: its answer, or "error: message".
+Json owner_call(OwnedObjects const& objects, std::string const& method, Json const& params) {
+    Header header{};
+    header.sequence = 100;
+    header.hash = std::string(64, '0');
+    try {
+        return rpc::owner_methods(rpc::Context{objects, params, header, 2}, method);
+    } catch (rpc::Failure const& failure) {
+        return failure.value.at("error").get<std::string>() + ": " + failure.value.value("error_message", "");
+    }
+}
+// An account root for `id` and its owner directory's pages, each listing its keys.
+void owner_directory(OwnedObjects& objects, ::xrpl::AccountID const& id, std::vector<std::vector<::xrpl::uint256>> const& pages) {
+    namespace r = ::xrpl;
+    r::STLedgerEntry root(r::keylet::account(id));
+    root.setAccountID(r::sfAccount, id);
+    root.setFieldAmount(r::sfBalance, r::STAmount(r::XRPAmount{100000000}));
+    objects.put(root);
+    auto dir = r::keylet::ownerDir(id);
+    for (std::uint64_t n = 0; n < pages.size(); ++n) {
+        r::STLedgerEntry page(n ? r::keylet::page(dir, n) : dir);
+        page.setAccountID(r::sfOwner, id);
+        page.setFieldH256(r::sfRootIndex, dir.key);
+        page.setFieldV256(r::sfIndexes, r::STVector256(r::sfIndexes, pages[n]));
+        if (n + 1 < pages.size()) page.setFieldU64(r::sfIndexNext, n + 1);
+        if (n) page.setFieldU64(r::sfIndexPrevious, n - 1);
+        objects.put(page);
+    }
+}
+// A trust line `owner` holds (the low side, on its page 0) in currency `code`, owner's limit 100.
+::xrpl::uint256 owned_line(OwnedObjects& objects, ::xrpl::AccountID const& owner, ::xrpl::AccountID const& peer, std::string const& code, unsigned key) {
+    namespace r = ::xrpl;
+    r::Currency currency;
+    EXPECT_TRUE(r::toCurrency(currency, code));
+    r::STLedgerEntry line(r::Keylet{r::ltRIPPLE_STATE, r::uint256{key}});
+    line.setFieldAmount(r::sfBalance, r::STAmount(r::Issue{currency, r::noAccount()}, 0));
+    line.setFieldAmount(r::sfLowLimit, r::STAmount(r::Issue{currency, owner}, 100));
+    line.setFieldAmount(r::sfHighLimit, r::STAmount(r::Issue{currency, peer}, 0));
+    line.setFieldU64(r::sfLowNode, 0);
+    objects.put(line);
+    return line.key();
+}
+}
+// xrpld 3.5.0's account_currencies pages (AccountCurrenciesHandler, tuning::kAccountCurrencies):
+// limit 10 to 10,000 counting every directory entry walked, a marker "<last entry>,<its page>"
+// only when an entry follows, and a marker naming a key its page does not list refused.
+TEST(Rpc, AccountCurrenciesPaged) {
+    namespace r = ::xrpl;
+    r::AccountID owner{1}, peer{2};
+    OwnedObjects objects;
+    std::vector<r::uint256> lines;
+    for (unsigned n = 0; n < 12; ++n) lines.push_back(owned_line(objects, owner, peer, "C" + std::string(1, char('A' + n)) + "X", 300 + n));
+    owner_directory(objects, owner, {lines});
+    Json account{{"account", r::toBase58(owner)}};
+    auto with = [&](Json more) { auto params = account; params.update(more); return params; };
+    auto first = owner_call(objects, "account_currencies", with({{"limit", 10}}));
+    EXPECT_EQ(first.at("receive_currencies").size(), 10u);
+    EXPECT_EQ(first.at("send_currencies"), Json::array());
+    EXPECT_EQ(first.at("limit"), 10);
+    EXPECT_EQ(first.at("marker"), r::to_string(lines[9]) + ",0");
+    EXPECT_EQ(owner_call(objects, "account_currencies", with({{"limit", 3}})), first);  // raised to 10
+    auto rest = owner_call(objects, "account_currencies", with({{"limit", 10}, {"marker", first.at("marker")}}));
+    EXPECT_EQ(rest.at("receive_currencies"), Json::array({"CKX", "CLX"}));
+    EXPECT_FALSE(rest.contains("marker"));
+    EXPECT_EQ(owner_call(objects, "account_currencies", with({{"limit", 11}})).at("marker"), r::to_string(lines[10]) + ",0");
+    EXPECT_FALSE(owner_call(objects, "account_currencies", with({{"limit", 12}})).contains("marker"));
+    EXPECT_EQ(owner_call(objects, "account_currencies", account).at("receive_currencies").size(), 12u);
+    // '+' before the page and anything after a second comma are read; page 1 does not exist.
+    EXPECT_EQ(owner_call(objects, "account_currencies", with({{"limit", 10}, {"marker", r::to_string(lines[9]) + ",+0,x"}})), rest);
+    EXPECT_EQ(owner_call(objects, "account_currencies", with({{"marker", r::to_string(lines[9]) + ",1"}})), Json("invalidParams: Invalid parameters."));
+    EXPECT_EQ(owner_call(objects, "account_currencies", with({{"limit", 5}, {"marker", 1}})), Json("invalidParams: Invalid field 'marker', not string."));
+}
+// PR 8274 (AccountLines_test testMarkerNewObjectTypes): a marker on any entry the owner directory
+// lists pages on, found on the page its owner-directory node fields name; 3.4.1's allowlist
+// refused one on a Credential, and took one on an escrow naming the account as its destination
+// that the account's directory does not list.
+TEST(Rpc, OwnerMarkersOnAnyListedEntry) {
+    namespace r = ::xrpl;
+    r::AccountID owner{1}, peer{2}, issuer{3}, other{4};
+    OwnedObjects objects;
+    std::vector<r::uint256> root{owned_line(objects, owner, peer, "USD", 300)};
+    for (unsigned n = 0; n < 12; ++n) {
+        r::STLedgerEntry credential(r::Keylet{r::ltCREDENTIAL, r::uint256{400 + n}});
+        credential.setAccountID(r::sfSubject, owner);
+        credential.setAccountID(r::sfIssuer, issuer);
+        credential.setFieldU64(r::sfSubjectNode, 0);
+        objects.put(credential); root.push_back(credential.key());
+    }
+    r::STLedgerEntry escrow(r::Keylet{r::ltESCROW, r::uint256{500}}), unlisted(r::Keylet{r::ltESCROW, r::uint256{501}});
+    for (auto* e : {&escrow, &unlisted}) {
+        e->setAccountID(r::sfAccount, other);
+        e->setAccountID(r::sfDestination, owner);
+        e->setFieldU64(r::sfDestinationNode, 1);
+        objects.put(*e);
+    }
+    owner_directory(objects, owner, {root, {escrow.key()}});
+    Json account{{"account", r::toBase58(owner)}};
+    auto with = [&](Json more) { auto params = account; params.update(more); return params; };
+    for (auto method : {"account_lines", "account_offers", "account_channels"}) {
+        auto first = owner_call(objects, method, with({{"limit", 10}}));
+        ASSERT_TRUE(first.is_object()) << method << ": " << first;
+        EXPECT_EQ(first.at("marker"), r::to_string(root[9]) + ",0") << method;
+        auto second = owner_call(objects, method, with({{"limit", 10}, {"marker", first.at("marker")}}));
+        ASSERT_TRUE(second.is_object()) << method << ": " << second;
+        EXPECT_FALSE(second.contains("marker")) << method;
+        EXPECT_TRUE(owner_call(objects, method, with({{"marker", r::to_string(escrow.key()) + ",1"}})).is_object()) << method;
+        // Its hint page is only where the walk looks first.
+        EXPECT_TRUE(owner_call(objects, method, with({{"marker", r::to_string(escrow.key()) + ",0"}})).is_object()) << method;
+        EXPECT_EQ(owner_call(objects, method, with({{"marker", r::to_string(unlisted.key()) + ",1"}})), Json("invalidParams: Invalid parameters.")) << method;
+    }
+    EXPECT_EQ(owner_call(objects, "account_lines", with({{"limit", 10}})).at("lines").size(), 1u);
+    // The marker's form (parseAccountMarker): account_lines and _channels refuse a bad one with
+    // plain invalidParams, account_offers with "Invalid field 'marker'.".
+    auto key = r::to_string(root[3]);
+    for (auto const& bad : {std::string("NOT_A_MARKER"), key, key + ",", key + ",-1", key + ",1x", "G" + key.substr(1) + ",0"}) {
+        EXPECT_EQ(owner_call(objects, "account_lines", with({{"marker", bad}})), Json("invalidParams: Invalid parameters.")) << bad;
+        EXPECT_EQ(owner_call(objects, "account_offers", with({{"marker", bad}})), Json("invalidParams: Invalid field 'marker'.")) << bad;
+    }
+    EXPECT_EQ(owner_call(objects, "account_lines", with({{"marker", true}})), Json("invalidParams: Invalid field 'marker', not string."));
+    EXPECT_TRUE(owner_call(objects, "account_lines", with({{"marker", key + ",+0,ignored"}})).is_object());
+}
+// xrpld 3.5.0 counts a TransactionProposal among account_objects' deletion blockers (it blocks
+// AccountDelete); a ticket still is none.
+TEST(Rpc, AccountObjectsDeletionBlockersIncludeTransactionProposals) {
+    namespace r = ::xrpl;
+    r::AccountID owner{1};
+    OwnedObjects objects;
+    r::STLedgerEntry proposal(r::Keylet{r::ltTRANSACTION_PROPOSAL, r::uint256{600}});
+    proposal.setAccountID(r::sfOwner, owner);
+    r::STLedgerEntry ticket(r::Keylet{r::ltTICKET, r::uint256{601}});
+    ticket.setAccountID(r::sfAccount, owner);
+    for (auto const* object : {&proposal, &ticket}) objects.put(*object);
+    owner_directory(objects, owner, {{proposal.key(), ticket.key()}});
+    Json account{{"account", r::toBase58(owner)}};
+    auto with = [&](Json more) { auto params = account; params.update(more); return params; };
+    EXPECT_EQ(owned_objects(objects, account), Json::array({"TransactionProposal", "Ticket"}));
+    EXPECT_EQ(owned_objects(objects, with({{"deletion_blockers_only", true}})), Json::array({"TransactionProposal"}));
+    EXPECT_EQ(owned_objects(objects, with({{"deletion_blockers_only", true}, {"type", "transaction_proposal"}})), Json::array({"TransactionProposal"}));
+    EXPECT_EQ(owned_objects(objects, with({{"deletion_blockers_only", true}, {"type", "check"}})), Json::array());
+}

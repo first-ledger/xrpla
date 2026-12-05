@@ -29,7 +29,7 @@ class XrplaConan(ConanFile):
         if self.settings.os == "Linux":
             self.requires("jemalloc/5.3.0")
         if self.options.with_libxrpl:
-            self.requires("xrpl/3.4.1#c863587f4c25d5984ae70baf145c7a5c")
+            self.requires("xrpl/3.5.0#953001be031484a74f2a0b43e5950de7")
             self.requires("rocksdb/10.5.1")
             self.requires("nudb/2.0.9")
             self.requires("sqlite3/3.53.0")

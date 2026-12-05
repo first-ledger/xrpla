@@ -2,8 +2,8 @@
 
 XRPLA serves the XRP Ledger's public JSON-RPC and WebSocket API over validated history. The same
 methods are answered from a piece cache (mirror, standalone, connected) and from a RocksDB store
-(`xrpla serve --dir STORE`). xrpld's methods answer as xrpld 3.4.1 does (XRPLA links libxrpl
-3.4.1); Clio's methods follow Clio 2.7 (2.8 for the MPT account methods and `nft_history`).
+(`xrpla serve --dir STORE`). xrpld's methods answer as xrpld 3.5.0 does (XRPLA links libxrpl
+3.5.0); Clio's methods follow Clio 2.7 (2.8 for the MPT account methods and `nft_history`).
 
 XRPLA has no admin methods. Requests are answered for validated ledgers only; there is no open
 ledger and no consensus. `[serve] admin` (`xrpla serve --admin`) is an optional listener for
@@ -20,7 +20,7 @@ Methods follow the rippled 3.x handlers, including their limits, markers and err
 
 | Area | Methods |
 |---|---|
-| Ledgers | `ledger`, `ledger_closed`, `ledger_range`, `ledger_data` (with Clio's `out_of_order`), `ledger_entry` (every selector of xrpld 3.4, and Clio's `include_deleted`), `book_changes` |
+| Ledgers | `ledger`, `ledger_closed`, `ledger_range`, `ledger_data` (with Clio's `out_of_order`), `ledger_entry` (every selector of xrpld 3.5, and Clio's `include_deleted`), `book_changes` |
 | Transactions | `tx` (with `ctid`), `transaction_entry`, `account_tx`, `nft_history` (Clio) |
 | Accounts | `account_info`, `account_lines`, `account_objects`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts`, `gateway_balances`, `noripple_check`, `deposit_authorized`, `account_mptokens` and `account_mptoken_issuances` (Clio) |
 | DEX, AMM, NFT, MPT | `book_offers`, `amm_info`, `nft_buy_offers`, `nft_sell_offers`, `nft_info`, `nfts_by_issuer` and `mpt_holders` (Clio), `vault_info`, `get_aggregate_price` |
@@ -36,15 +36,23 @@ true; everyone else gets `unknownCmd`.
 
 ## Subscriptions
 
-Over WebSocket, `subscribe` takes the `ledger` and `transactions` streams and `accounts`, as xrpld
-does (in the request's `api_version`): each new ledger's `ledgerClosed` message, then its
-transactions in TransactionIndex order, with `owner_funds` on offers. `books` delivers the
+Over WebSocket, `subscribe` takes the `ledger` and `transactions` streams, `accounts` and
+`mpt_issuances` (xrpld 3.5.0: the transactions whose metadata names the issuance, whatever their
+result, in the transaction stream's message), as xrpld does (in the request's `api_version`):
+each new ledger's `ledgerClosed` message, then its transactions in TransactionIndex order, with
+`owner_funds` on offers. `books` delivers the
 transactions that created, changed or removed an offer in a book (`both` adds the reverse book,
 `domain` a permissioned domain's book), and with `snapshot` the answer carries the book's offers
 now (`offers`, or `bids` and `asks` with `both`).
 
+As in xrpld 3.5.0, a connection holds at most 100,000 subscriptions (accounts, issuances and
+books, a book with `both` counting twice), a request asks for at most 100 book snapshot pages, a
+malformed `books` entry fails the whole request, and a book named twice is subscribed once. The
+parts of a request are applied in xrpld's order and those before a part that fails stay applied.
+
 They are validated transactions only, so `transactions_proposed` and `accounts_proposed` are not
-offered, nor are `server`, `validations` or `manifests`. Each ledger's messages are rendered once
+offered, nor are `server`, `validations` or `manifests`; `account_history_tx_stream` (admin-only
+since xrpld 3.5.0) and `url` answer `noPermission`. Each ledger's messages are rendered once
 and the same text is sent to every subscriber; a subscriber that falls 4,096 messages behind is
 disconnected. Streams publish ledgers as the server gains them: every few seconds on standalone
 and connected nodes, which follow the network.
@@ -94,6 +102,16 @@ The detailed probe rules are documented with `forward` in
   while the archive and every restore keep them. `book_changes` for such a ledger reports the
   crossings of the transactions it can show, as Clio does, where xrpld fails the request
   (`internal`).
+- Answers follow xrpld 3.5.0's changes: `account_currencies` and `noripple_check` are paginated
+  (`limit` and `marker`); account_lines, account_offers and account_channels accept a marker on
+  any entry of the account's owner directory; the account methods and `ledger` check the ledger
+  named, then their own fields, then look the ledger up; `ledger` lists a `ctid` on each expanded
+  transaction and warns of a `type` field; `ledger_entry` takes checks, NFT offers, payment
+  channels and signer lists as objects, and `transaction_proposal`; `transaction_entry` answers
+  `malformedRequest` for a `tx_hash` that is not a string and `deposit_authorized`
+  `badCredentials` for an all-zero credential. A WebSocket request over 1,000,000 bytes closes
+  the connection (1009) and `jsonInvalid` echoes at most 256 bytes. `owner_info`, admin-only
+  since 3.5.0, answers `unknownCmd` here as every admin method does.
 - Answers follow xrpld 3.4.0's changes: ledger listings carry the same synthetic metadata fields
   as `tx` (`delivered_amount` also for AccountDelete, `nftoken_id(s)`, `offer_id`,
   `mpt_issuance_id`); `account_info` always lists the DisallowIncoming and Clawback flags;
@@ -114,7 +132,7 @@ The detailed probe rules are documented with `forward` in
   created by MPTokenAuthorize. Its pages, like those of `nfts_by_issuer`, depend on the
   candidates each server has seen, so page boundaries can differ while the concatenated answer
   is the same.
-- `feature` lists every amendment libxrpl 3.4 knows, `supported` meaning this build implements
+- `feature` lists every amendment libxrpl 3.5 knows, `supported` meaning this build implements
   it, with xrpld's `majority` time where the ledger records one.
 - `nft_info` answers from the token's newest recorded state at or before the requested ledger
   (owner, URI and burned flag); its `ledger_index` is the ledger where that state began (the

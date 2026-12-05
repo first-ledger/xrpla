@@ -380,7 +380,7 @@ std::uint32_t sequence_of(Bytes const& key) {
 std::optional<ValidationQuorum::Counted> ValidationQuorum::add(Bytes const& serialized, std::chrono::steady_clock::time_point now) {
     try {
         r::SerialIter it(serialized.data(), serialized.size());
-        r::STValidation validation(it, [](r::PublicKey const& key) { return r::calcNodeID(key); }, {true, true});
+        r::STValidation validation(it, [](r::PublicKey const& key) { return r::calcNodeID(key); }, {true});
         if (!validation.isValid()) return std::nullopt;
         auto signer = raw(validation.getSignerPublic());
         auto master = master_for(signer);

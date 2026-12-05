@@ -1,4 +1,5 @@
 #include "rpc.hpp"
+#include <xrpl/basics/Number.h>
 #include <xrpl/protocol/Book.h>
 #include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -103,8 +104,9 @@ r::STAmount funds(Funding& f, r::AccountID const& holder, r::Issue const& issue)
 }
 Json books(Context const& ctx) {
     auto const& p = ctx.params;
-    // In xrpld 3.4.1's order: both sides present, objects (or null), well formed, then their
-    // assets, then their issuers, the taker, the domain, the market and the limit.
+    // In xrpld 3.4.1's order (BookOffers.cpp is unchanged in 3.5.0): both sides present, objects
+    // (or null), well formed, then their assets, then their issuers, the taker, the domain, the
+    // market and the limit.
     for (auto name : {"taker_pays", "taker_gets"}) if (!p.contains(name)) fail(r::RpcInvalidParams, std::string("Missing field '") + name + "'.");
     auto const& pays_json = p.at("taker_pays");
     auto const& gets_json = p.at("taker_gets");
@@ -207,7 +209,11 @@ Json books(Context const& ctx) {
             auto value = json(*offer);
             if (funded < selling) {
                 value["taker_gets_funded"] = json(funded);
-                value["taker_pays_funded"] = json(std::min(buying, r::multiply(funded, rate_of_dir, pays)));
+                // xrpld 3.5.0's takerPaysFunded (NetworkOPs.cpp, PR 8480): min(buying, funded * rate)
+                // compared as a Number before it is built, so a product past what XRP can hold is
+                // clamped to `buying` (3.4.1's multiply threw it). The same product as multiply's.
+                r::Number product = r::Number{funded} * r::Number{rate_of_dir};
+                value["taker_pays_funded"] = json(product >= r::Number{buying} ? buying : r::STAmount{buying.asset(), product});
             }
             remaining[owner] = balance - (transfer == r::kParityRate ? funded : std::min(balance, r::multiply(funded, transfer)));
             if (first) value["owner_funds"] = balance.getText();

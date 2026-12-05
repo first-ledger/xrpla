@@ -458,7 +458,7 @@ class PieceQueries(unittest.TestCase):
             self.assertEqual(markers, sorted(set(markers)))
 
     def refused(self, method, code, message=None, **params):
-        """An error, alike from both backends, with xrpld 3.4.1's code (and message)."""
+        """An error, alike from both backends, with xrpld 3.5.0's code (and message)."""
         answer = self.same(method, **params)
         self.assertEqual(answer.get('error'), code, f'{method} {json.dumps(params)}: {answer}')
         if message is not None: self.assertEqual(answer.get('error_message'), message, f'{method} {json.dumps(params)}')
@@ -548,8 +548,11 @@ class PieceQueries(unittest.TestCase):
         self.refused('noripple_check', 'invalidParams', "Invalid field 'account'.", account=5, role='user', ledger_index=4000000000)
         self.refused('noripple_check', 'invalidParams', "Invalid field 'role'.", account=account, role='x', ledger_index=4000000000)
         self.refused('noripple_check', 'invalidParams', "Invalid field 'limit'.", account=account, role='user', limit=0, ledger_index=4000000000)
-        malformed = self.refused('noripple_check', 'actMalformed', None, account='bad', role='user', transactions=True)
-        self.assertEqual((malformed['transactions'], malformed['ledger_index']), ([], self.last))
+        # A malformed account comes alone since 3.5.0 (NoRippleCheck_test: no transactions, no
+        # ledger fields), and before the ledger is looked up.
+        malformed = self.refused('noripple_check', 'actMalformed', 'Account malformed.', account='bad', role='user', transactions=True)
+        for field in ('transactions', 'ledger_hash', 'ledger_index', 'validated'): self.assertNotIn(field, malformed)
+        self.refused('noripple_check', 'actMalformed', 'Account malformed.', account='bad', role='user', ledger_index=4000000000)
         key = self.same('ledger_entry', account_root=account)['index']
         self.assertIn('node_binary', self.same('ledger_entry', index=key, binary=1))
         self.assertIn('node_binary', self.same('ledger_entry', index=key, binary='x', api_version=2))
@@ -566,6 +569,227 @@ class PieceQueries(unittest.TestCase):
         # Clio's ledger_index: validated, and its message for a date before the first ledger.
         self.assertIs(self.same('ledger_index')['validated'], True)
         self.refused('ledger_index', 'lgrNotFound', 'ledgerNotInRange', date='2000-01-02T00:00:00Z')
+
+    def test_spec_order_as_xrpld(self):
+        # xrpld 3.5.0's rpc-spec handlers (ledger, account_info, account_lines, _offers, _channels,
+        # _currencies, _nfts) read the ledger's form first, then their own fields in the spec's
+        # order, and only then look the ledger up (AccountLines_test, AccountInfo_test,
+        # LedgerRPC_test, rpc-spec's SpecLedgerTests).
+        a = self.existing()[0]
+        b = address(bytes(range(1, 21)))  # well formed, never funded
+        self.refused('account_info', 'actNotFound', None, account=b)
+        gone = self.last + 1000
+        owners = ('account_lines', 'account_offers', 'account_channels', 'account_currencies', 'account_nfts')
+        for method in owners + ('account_info',):
+            self.refused(method, 'invalidParams', "Invalid field 'ledger_hash', not hex string.", ledger_hash=1)
+            self.refused(method, 'invalidParams', "Invalid field 'ledger_hash', not hex string.", account='llIIOO', ledger_hash=1)
+            self.refused(method, 'invalidParams', "Invalid field 'ledger_index', not string or number.", ledger_index='potato')
+            self.refused(method, 'invalidParams', "Exactly one of 'ledger_hash' or 'ledger_index' can be specified.", ledger_hash=1, ledger_index='x')
+            self.refused(method, 'invalidParams', "Missing field 'account'.")
+            self.refused(method, 'invalidParams', "Invalid field 'account'.", account=1, ledger_index=gone)
+            self.refused(method, 'lgrNotFound', 'ledgerNotFound', account=a, ledger_index=gone)
+        self.refused('account_currencies', 'invalidParams', "Invalid field 'ledger_hash', not hex string.", ident='llIIOO', ledger_hash=1)
+        self.refused('account_info', 'invalidParams', "Invalid field 'ledger_hash', not hex string.", ident=5, ledger_hash='x')
+        # account_objects is not spec-based in 3.5.0: its account before the ledger's form, as in 3.4.1.
+        self.refused('account_objects', 'invalidParams', "Missing field 'account'.", ledger_index='potato')
+        # A bad limit or marker beats a malformed or unfunded account and a ledger not held.
+        self.refused('account_lines', 'invalidParams', "Invalid field 'limit', not unsigned integer.", account=b, limit=-1)
+        self.refused('account_offers', 'invalidParams', "Invalid field 'limit', not unsigned integer.", account='', limit='0')
+        for method in ('account_nfts', 'account_channels', 'account_currencies'):
+            self.refused(method, 'invalidParams', "Invalid field 'limit'.", account=b, limit=0)
+        self.refused('account_nfts', 'invalidParams', "Invalid field 'limit'.", account=a, limit=0, ledger_index=gone)
+        self.refused('account_offers', 'invalidParams', "Invalid field 'marker'.", account=a, marker='NOT_A_MARKER', ledger_index=gone)
+        self.refused('account_nfts', 'invalidParams', "Invalid field 'marker'.", account=b, marker='NOT_A_MARKER')
+        self.refused('account_nfts', 'invalidParams', "Invalid field 'marker', not string.", account=a, marker=17, ledger_index=gone)
+        for method in ('account_lines', 'account_channels', 'account_currencies'):
+            self.refused(method, 'invalidParams', 'Invalid parameters.', account=b, marker='NOT_A_MARKER')
+        # accountId fields (account_channels, account_nfts): a malformed address is actMalformed
+        # alone, before the lookup; account_channels' destination_account too, before actNotFound.
+        for method in ('account_channels', 'account_nfts'):
+            self.assertNotIn('ledger_index', self.refused(method, 'actMalformed', 'Account malformed.', account='llIIOO', ledger_index=gone))
+        self.refused('account_channels', 'actMalformed', 'Account malformed.', account=b, destination_account='llIIOO')
+        self.refused('account_channels', 'invalidParams', "Invalid field 'destination_account'.", account=b, destination_account=1)
+        # deferredAccountId (account_lines, _offers, _currencies): after the lookup, with its fields.
+        for method in ('account_lines', 'account_offers', 'account_currencies'):
+            answer = self.refused(method, 'actMalformed', 'Account malformed.', account='llIIOO')
+            self.assertEqual((answer['ledger_index'], answer['validated']), (self.last, True))
+            self.refused(method, 'lgrNotFound', 'ledgerNotFound', account='llIIOO', ledger_index=gone)
+        # account_lines' peer: its type checked with the fields, its address after actNotFound.
+        self.refused('account_lines', 'invalidParams', "Invalid field 'peer'.", account=b, peer=1)
+        self.refused('account_lines', 'actNotFound', 'Account not found.', account=b, peer='llIIOO')
+        self.assertIn('ledger_index', self.refused('account_lines', 'actMalformed', 'Account malformed.', account=a, peer='llIIOO'))
+        self.assertEqual(self.same('account_lines', account=a, peer='')['lines'], self.same('account_lines', account=a)['lines'])
+        self.assertEqual(self.same('account_lines', account=a, ignore_default='false'), self.same('account_lines', account=a, ignore_default=True))
+        # account_info (AccountInfoHandler): `ident` ignored beside `account`; queue on a closed
+        # ledger refused before the account root is read, a v2 signer_lists not boolean after.
+        self.assertEqual(self.same('account_info', account=a, ident=1), self.same('account_info', account=a))
+        self.refused('account_info', 'invalidParams', "Invalid field 'ledger_index', not string or number.", account=5, ledger_index={})
+        self.assertNotIn('account_data', self.refused('account_info', 'invalidParams', 'Invalid parameters.', account=a, queue='false', ledger_index=self.last))
+        answer = self.refused('account_info', 'invalidParams', 'Invalid parameters.', account=a, signer_lists='yes', api_version=2)
+        self.assertIn('account_data', answer); self.assertNotIn('signer_lists', answer)
+        # ledger: the selector's form before the flags, the flags before the lookup.
+        for version in (1, 2):
+            self.refused('ledger', 'invalidParams', "Invalid field 'ledger_index', not string or number.", ledger_index='potato', full='blah', api_version=version)
+        self.refused('ledger', 'invalidParams', "Invalid field 'ledger_hash', not hex string.", ledger_hash=2, binary='x')
+        self.refused('ledger', 'invalidParams', "Invalid field 'ledger', not string or number.", ledger='invalid', expand=1)
+        self.refused('ledger', 'invalidParams', "Exactly one of 'ledger_hash' or 'ledger_index' can be specified.", ledger_hash='0' * 64, ledger_index=5, full='x')
+        self.refused('ledger', 'invalidParams', 'Invalid parameters.', ledger_index=gone, full='blah')
+        self.refused('ledger', 'invalidParams', 'Invalid parameters.', full='blah')
+        self.refused('ledger', 'invalidParams', 'Invalid parameters.', ledger_index='validated', queue=True)
+        self.refused('ledger', 'noPermission', None, ledger_index=self.last, full=True)
+        # The deprecated `type`: a warning on a successful answer only.
+        warned = self.same('ledger', ledger_index=self.last, type='anything')
+        self.assertEqual([w['id'] for w in warned['warnings']], [2004])
+        self.assertTrue(warned['warnings'][0]['message'].endswith('Field `type` is deprecated.'))
+        self.assertNotIn('warnings', self.same('ledger', ledger_index=self.last))
+        self.assertNotIn('warnings', self.refused('ledger', 'lgrNotFound', None, ledger_index=gone, type='x'))
+
+    def test_more_checks_as_xrpld(self):
+        # noripple_check, transaction_entry, deposit_authorized and gateway_balances as
+        # NoRippleCheck_test, TransactionEntry_test, DepositAuthorized_test and GatewayBalances_test
+        # (3.5.0) have them.
+        accounts = self.existing(); a = accounts[0]
+        b = address(bytes(range(1, 21)))
+        gone = self.last + 1000
+        # noripple_check: account, role, limit, marker and (v2) transactions before the ledger;
+        # actNotFound, then the marker's entry on its page, after it.
+        self.refused('noripple_check', 'invalidParams', "Missing field 'account'.")
+        self.refused('noripple_check', 'actMalformed', 'Account malformed.', account='bad')
+        self.refused('noripple_check', 'invalidParams', "Missing field 'role'.", account=a)
+        self.refused('noripple_check', 'invalidParams', "Invalid field 'role', not string.", account=a, role={})
+        self.refused('noripple_check', 'invalidParams', "Invalid field 'marker', not string.", account=a, role='user', marker=5)
+        for bad in ('x', 'ABC,0', '0' * 64, '0' * 64 + ',', '0' * 64 + ',-1', '0' * 64 + ',1x', 'G' * 64 + ',0'):
+            self.refused('noripple_check', 'invalidParams', "Invalid field 'marker'.", account=a, role='user', marker=bad, ledger_index=gone)
+        self.refused('noripple_check', 'invalidParams', 'Invalid parameters.', account=a, role='user', marker='0,0')
+        self.refused('noripple_check', 'invalidParams', 'Invalid parameters.', account=a, role='user', marker='1' * 64 + ',0')
+        self.refused('noripple_check', 'actNotFound', 'Account not found.', account=b, role='user', marker='0,0')
+        self.assertNotIn('transactions', self.same('noripple_check', account=a, role='user'))
+        # Pages: `limit` counts problems (the account's DefaultRipple one, first page only, among
+        # them); each page numbers its transactions from the account's Sequence.
+        holder = next((x for x in accounts for role in ('user', 'gateway')
+                       if 'marker' in self.store.call('noripple_check', {'account': x, 'role': role, 'limit': 10})), None)
+        if holder:
+            role = 'user' if 'marker' in self.store.call('noripple_check', {'account': holder, 'role': 'user', 'limit': 10}) else 'gateway'
+            first = self.same('noripple_check', account=holder, role=role, limit=10, transactions=True)
+            self.assertEqual(first['limit'], 10)
+            key, page = first['marker'].split(',')
+            self.assertEqual((len(key), page), (64, str(int(page))))
+            self.assertLessEqual(len(first['problems']), 11)
+            second = self.same('noripple_check', account=holder, role=role, limit=10, transactions=True, marker=first['marker'])
+            self.assertFalse(any(p.startswith('You appear to have set') for p in second['problems']))
+            if second['transactions']: self.assertEqual(second['transactions'][0]['Sequence'], first['transactions'][0]['Sequence'])
+            self.assertEqual(self.same('noripple_check', account=holder, role=role, limit=10, marker=key + ',+' + page + ',junk'),
+                             self.same('noripple_check', account=holder, role=role, limit=10, marker=first['marker']))
+        # transaction_entry: a tx_hash not a string is malformedRequest, named on the ledger's fields.
+        for bad in ([], [1], {}, {'a': 1}):
+            answer = self.refused('transaction_entry', 'malformedRequest', None, tx_hash=bad, ledger_index=self.last)
+            self.assertNotIn('error_code', answer); self.assertIsNone(answer['error_message'])
+            self.assertEqual(answer['ledger_index'], self.last)
+        self.refused('transaction_entry', 'fieldNotFoundTransaction', None, ledger_index=self.last)
+        self.refused('transaction_entry', 'notYetImplemented', None, tx_hash=[])
+        # deposit_authorized: an all-zero credential ID (as uint256 reads '0' too) does not exist.
+        both = {'source_account': accounts[0], 'destination_account': accounts[-1]}
+        for zero in ('0', '0' * 64):
+            self.assertEqual(self.refused('deposit_authorized', 'badCredentials', "credentials don't exist", credentials=[zero], **both)['ledger_index'], self.last)
+        # gateway_balances: a non-string account is refused for it, whatever ident is.
+        for version in (1, 2):
+            self.refused('gateway_balances', 'invalidParams', "Invalid field 'account'.", account=42, hotwallet=a, api_version=version)
+            self.refused('gateway_balances', 'invalidParams', "Invalid field 'account'.", account=42, ident=42, api_version=version)
+            self.refused('gateway_balances', 'invalidParams', "Invalid field 'ident'.", ident=42, api_version=version)
+
+    def test_account_currencies_pages(self):
+        # xrpld 3.5.0 pages account_currencies (AccountCurrencies_test): limit 10 to 10,000
+        # (default), counting every owner-directory entry; the marker "<key>,<page listing it>".
+        accounts = self.existing(); a = accounts[0]
+        self.refused('account_currencies', 'invalidParams', "Invalid field 'limit', not unsigned integer.", account=a, limit='5')
+        self.refused('account_currencies', 'invalidParams', "Invalid field 'limit', not unsigned integer.", account=a, limit=True)
+        self.refused('account_currencies', 'invalidParams', "Invalid field 'limit'.", account=a, limit=0)
+        self.assertEqual(self.same('account_currencies', account=a, limit=None), self.same('account_currencies', account=a))
+        self.refused('account_currencies', 'invalidParams', "Invalid field 'marker', not string.", account=a, marker=1)
+        self.refused('account_currencies', 'invalidParams', 'Invalid parameters.', account=a, marker='NOT_A_MARKER')
+        self.refused('account_currencies', 'invalidParams', 'Invalid parameters.', account=a, marker='0' * 64 + ',0')
+        rich = next((x for x in accounts if 'marker' in self.store.call('account_currencies', {'account': x, 'limit': 10})), None)
+        if not rich: return  # no surveyed account owns more than 10 entries
+        full = self.same('account_currencies', account=rich)
+        self.assertNotIn('marker', full)
+        marker, send, receive = None, set(), set()
+        while True:
+            page = self.same('account_currencies', account=rich, limit=1, **({'marker': marker} if marker else {}))
+            send |= set(page['send_currencies']); receive |= set(page['receive_currencies'])
+            marker = page.get('marker')
+            if not marker: break
+            self.assertEqual(page['limit'], 10)
+        self.assertEqual((send, receive), (set(full['send_currencies']), set(full['receive_currencies'])))
+        first = self.same('account_currencies', account=rich, limit=10)
+        key, page = first['marker'].split(',')
+        self.refused('account_currencies', 'invalidParams', 'Invalid parameters.', account=rich, marker=f'{key},{int(page) + 1}')
+        self.assertEqual(self.same('account_currencies', account=rich, limit=10, marker=f'{key},+{page},x'),
+                         self.same('account_currencies', account=rich, limit=10, marker=first['marker']))
+
+    def test_ledger_ctids(self):
+        # xrpld 3.5.0 (PR 6401, LedgerToJson's fillJsonTx): every expanded transaction of a
+        # ledger listing carries its ctid (network 0 here), JSON or binary, in API v1 and v2;
+        # hashes alone carry none.
+        checked = 0
+        for seq in self.ledgers()[:6]:
+            listing = lambda **flags: self.same('ledger', ledger_index=seq, transactions=True, **flags)['ledger']['transactions']
+            v2 = listing(expand=True, api_version=2)
+            if not v2: continue
+            want = [f"C{seq:07X}{t['meta']['TransactionIndex']:04X}0000" for t in v2]
+            self.assertEqual([t.get('ctid') for t in v2], want)
+            self.assertEqual([t.get('ctid') for t in listing(expand=True, api_version=1)], want)
+            self.assertEqual([t.get('ctid') for t in listing(expand=True, binary=True, api_version=2)], want)
+            self.assertEqual([t.get('ctid') for t in listing(expand=True, binary=True, api_version=1)], want)
+            self.assertTrue(all(isinstance(t, str) for t in listing()))
+            checked += 1
+        if not checked: self.skipTest('no transactions in the sampled ledgers')
+
+    def test_ledger_entry_objects_as_xrpld(self):
+        # xrpld 3.5.0 (PR 6319) names a check, NFT offer, payment channel and signer list by their
+        # fields as well as their key, and the new transaction_proposal by account and ticket
+        # (LedgerEntry_test's runLedgerEntryTest: a missing subfield malformedRequest, a bad one
+        # the subfield's own error).
+        accounts = self.existing(); a = accounts[0]
+        at = {'ledger_index': self.last}
+        cases = [
+            ({'check': {'seq': 1}}, 'malformedRequest', "Missing field 'account'."),
+            ({'check': {'account': None, 'seq': 1}}, 'malformedRequest', "Missing field 'account'."),
+            ({'check': {'account': 'bad', 'seq': 1}}, 'malformedAddress', "Invalid field 'account', not AccountID."),
+            ({'check': {'account': a}}, 'malformedRequest', "Missing field 'seq'."),
+            ({'check': {'account': a, 'seq': 'x'}}, 'malformedRequest', "Invalid field 'seq', not number."),
+            ({'check': 5}, 'malformedRequest', "Invalid field 'check', not hex string or object."),
+            ({'nft_offer': {'owner': 'bad', 'seq': 1}}, 'malformedOwner', "Invalid field 'owner', not AccountID."),
+            ({'nft_offer': {'owner': a}}, 'malformedRequest', "Missing field 'seq'."),
+            ({'nft_offer': 5}, 'malformedRequest', "Invalid field 'nft_offer', not hex string or object."),
+            ({'payment_channel': {'destination': a, 'seq': 1}}, 'malformedRequest', "Missing field 'account'."),
+            ({'payment_channel': {'account': a, 'seq': 1}}, 'malformedRequest', "Missing field 'destination'."),
+            ({'payment_channel': {'account': a, 'destination': 5, 'seq': 1}}, 'malformedAddress', "Invalid field 'destination', not AccountID."),
+            ({'payment_channel': {'account': a, 'destination': a, 'seq': -1}}, 'malformedRequest', "Invalid field 'seq', not number."),
+            ({'payment_channel': 5}, 'malformedRequest', "Invalid field 'payment_channel', not hex string or object."),
+            ({'signer_list': {}}, 'malformedRequest', "Missing field 'account'."),
+            ({'signer_list': {'account': 'bad'}}, 'malformedAddress', "Invalid field 'account', not AccountID."),
+            ({'transaction_proposal': {'ticket_seq': 1}}, 'malformedRequest', "Missing field 'account'."),
+            ({'transaction_proposal': {'account': 'bad', 'ticket_seq': 1}}, 'malformedAddress', "Invalid field 'account', not AccountID."),
+            ({'transaction_proposal': {'account': a}}, 'malformedRequest', "Missing field 'ticket_seq'."),
+            ({'transaction_proposal': {'account': a, 'ticket_seq': 'x'}}, 'malformedRequest', "Invalid field 'ticket_seq', not number."),
+            ({'transaction_proposal': 5}, 'malformedRequest', "Invalid field 'transaction_proposal', not hex string."),
+            ({'check': {'account': a, 'seq': 1}, 'transaction_proposal': {'account': a, 'ticket_seq': 1}}, 'invalidParams', 'Too many fields provided.'),
+        ]
+        for params, code, message in cases:
+            self.refused('ledger_entry', code, message, **params, **at)
+        self.assertIn('index', self.refused('ledger_entry', 'entryNotFound', 'Entry not found.', transaction_proposal={'account': a, 'ticket_seq': 1}, **at))
+        self.assertIn('index', self.refused('ledger_entry', 'entryNotFound', 'Entry not found.', check={'account': a, 'seq': 4000000000}, **at))
+        root = self.same('ledger_entry', account_root=a, **at)['index']
+        self.refused('ledger_entry', 'unexpectedLedgerType', None, transaction_proposal=root, **at)
+        self.refused('ledger_entry', 'unexpectedLedgerType', None, check=root, **at)
+        # By fields, the entry its key names: checks (their Account and Sequence) and signer lists.
+        for account in accounts:
+            for type_, by_fields in (('check', lambda o: {'check': {'account': o['Account'], 'seq': o['Sequence']}}),
+                                     ('signer_list', lambda o: {'signer_list': {'account': account}})):
+                for found in self.same('account_objects', account=account, type=type_, **at)['account_objects'][:2]:
+                    if type_ == 'check' and found['Account'] != account: continue
+                    self.assertEqual(self.same('ledger_entry', **by_fields(found), **at)['index'], found['index'])
+        self.refused('ledger_entry', 'entryNotFound', None, signer_list=self.same('ledger', **at)['ledger']['ledger_hash'], **at)
 
     def test_tx_as_xrpld(self):
         txs = self.survey()['txs']

@@ -157,6 +157,57 @@ bool is_piece_cache(fs::path const&);
 // Applies to piece histories opened afterwards: a memory budget split across decoded pages
 // (30%), open segments (60%, about 150 MB each) and snapshot blocks (10%).
 void configure_piece_caches(std::size_t megabytes, unsigned warm_segments);
+// A cache's share of a lowered budget. `configured` is its share of `full`; the result is the
+// same fraction of `tight`. The product does not fit in 64 bits (a 64 GiB budget lowered to
+// 56 GiB), so this multiplies in 128 bits.
+std::size_t cache_share(std::size_t configured, std::size_t full, std::size_t tight);
+// The avg10 of a PSI memory file (/proc/pressure/memory, a cgroup's memory.pressure): the percent
+// of the last 10 s in which some task, or every task, stalled on memory. nullopt: not a PSI file.
+struct MemoryStall {
+    double some = 0, full = 0;
+};
+std::optional<MemoryStall> parse_memory_pressure(std::string_view text);
+// A server reading segment files makes the kernel reclaim page cache, which shows as short
+// stalls on a healthy host: these are the stalls that count as pressure. A shrinking cache reads
+// more from disk, so counting the small ones would feed on itself.
+inline constexpr double memory_stall_some_percent = 10, memory_stall_full_percent = 2;
+bool stall_is_pressure(MemoryStall);
+// Pages swapped in between two samples (10 s) that count as pressure: 4 MiB with 4 KiB pages. A
+// few pages are an idle process waking, not the host short of memory.
+inline constexpr std::uint64_t swap_in_pressure_pages = 1024;
+// What a cgroup has left: its limit less its working set, the usage less the inactive file pages
+// that reclaim takes first. Page cache counts in a cgroup's usage, and a process reading files
+// keeps that usage near the limit, so usage alone would read as no room at all.
+std::uint64_t cgroup_headroom(std::uint64_t limit, std::uint64_t usage, std::uint64_t inactive_file);
+// One observation of host memory. `available` is bytes still free, or 0 when it could not be
+// read: MemAvailable, or the smallest cgroup_headroom of the process's memory cgroup and its
+// ancestors with a limit (v2 memory.max or memory.high; v1 memory.limit_in_bytes) when that is
+// smaller. `pressured` is a cgroup at its limit, a stall_is_pressure (the cgroup's
+// memory.pressure or /proc/pressure/memory), or swap_in_pressure_pages swapped in since the
+// previous sample. Swap that is only occupied is not pressure: Linux keeps those pages until
+// they are touched or their process exits.
+struct HostMemory {
+    std::uint64_t available = 0;
+    bool pressured = false;
+};
+// The decode cache's budget. `configured` is what the operator asked for. `active` is what the
+// caches are held to now. `ceiling` is the most `active` may grow back to. While `pressured`, or
+// while under 6 GiB is available, `active` steps down (by an eighth, at least 1 GiB, or by what
+// available memory is short of 6 GiB when that is more, and not below 16 GiB or below
+// `configured` when that is smaller) and that size becomes the ceiling.
+// After 30 observations with no pressure and at least 16 GiB available, the ceiling rises by
+// 1 GiB, and `active` follows it, never past `configured`. A budget of 16 GiB or less does not
+// move, so the default (a quarter of memory, at most 64 GiB) changes only on a machine with more
+// than 64 GiB of RAM, or when the operator sets a cache above 16 GiB.
+struct CachePressure {
+    std::uint64_t configured = 0, active = 0, ceiling = 0;
+    unsigned calm = 0;
+};
+CachePressure cache_pressure_step(CachePressure state, HostMemory mem);
+// Holds every open piece cache to `bytes` (at most its configured budget) and sheds what is over.
+void apply_piece_cache_limit(std::size_t bytes);
+// Once, from serve: steps the budget from host memory every 10 s.
+void watch_piece_cache_pressure();
 // One shared instance per cache directory, reopened when the selection changes.
 std::shared_ptr<PieceHistory const> open_piece_history(fs::path const&);
 // index_pieces (operations.hpp) builds or checks the local indexes of every range in a piece cache.
