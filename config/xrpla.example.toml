@@ -207,6 +207,13 @@
 # limited: behind a proxy on this machine, the proxy limits its clients.
 #max_connections_per_ip = 64
 
+# WebSocket subscriptions all public sessions hold together: accounts, order books (a book with
+# "both" counts two) and MPT issuances. Each connection may hold 100,000, as with xrpld; this
+# bounds them all, about 32 bytes each (64 MB at the default). Past it, a subscribe that adds
+# more is answered tooBusy until others unsubscribe or disconnect. The admin listener's sessions
+# are not counted. 0: no limit.
+#max_subscriptions_total = 2000000
+
 # Whether clients on this machine's own addresses (127.0.0.1, ::1) are this machine's tools:
 # they may ask the server's internal methods (names starting with "_", which the stream parity
 # tool uses; anyone else is answered unknownCmd) and are not held to max_connections_per_ip.

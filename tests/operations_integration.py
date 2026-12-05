@@ -998,6 +998,62 @@ class Operations(unittest.TestCase):
         ws.send({'id': 13, 'command': 'subscribe', 'books': [dict(book, both=True)]})
         self.assertEqual(ws.receive()['status'], 'success')  # held already
 
+    def test_subscription_total(self):
+        # [serve] max_subscriptions_total: what all public sessions hold together (security audit
+        # 0.5.0, F1). Past it a subscribe adding more is answered tooBusy, the entries held
+        # already are not counted again, an unsubscribe or a closed session frees room, and the
+        # admin listener's sessions are not counted.
+        import hashlib
+        alphabet = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz'
+        def address(n):
+            body = bytes(1) + n.to_bytes(20, 'big')
+            data = int.from_bytes(body + hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4], 'big')
+            text = ''
+            while data: data, rest = divmod(data, 58); text = alphabet[rest] + text
+            return 'r' + text
+        accounts = [address(n) for n in range(1 << 152, (1 << 152) + 40)]
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0)); admin = sock.getsockname()[1]
+        port = self.serve('--max-subscriptions-total', 10, '--admin', f'127.0.0.1:{admin}')
+        def session(at):
+            ws = WebSocket(at); self.addCleanup(ws.sock.close); ws.sock.settimeout(30); return ws
+        def ask(ws, **request):
+            ws.send({'id': 1, 'command': request.pop('command', 'subscribe'), **request})
+            while True:  # stream messages may come between the answers
+                answer = ws.receive()
+                if answer.get('type') == 'response': return answer
+        def busy(answer): return (answer.get('error'), answer.get('error_message')) == ('tooBusy', 'Too many subscriptions on this server.')
+        book = {'taker_pays': {'currency': 'XRP'}, 'taker_gets': {'currency': 'USD', 'issuer': accounts[0]}}
+        a, b = session(port), session(port)
+        self.assertEqual(ask(a, accounts=accounts[:6])['status'], 'success')
+        self.assertTrue(busy(ask(b, accounts=accounts[10:15])))
+        self.assertEqual(ask(b, accounts=accounts[10:14])['status'], 'success')  # ten: exactly at the total
+        self.assertEqual(ask(a, accounts=accounts[:6])['status'], 'success')     # held already
+        for request in ({'books': [dict(book, both=True)]}, {'mpt_issuances': ['00000001' + 'AB' * 20]}, {'accounts': [accounts[20]]}):
+            self.assertTrue(busy(ask(b, **request)), request)
+        self.assertEqual(ask(a, command='unsubscribe', accounts=accounts[:2])['status'], 'success')
+        self.assertEqual(ask(b, books=[dict(book, both=True)])['status'], 'success')  # two: the room freed
+        self.assertTrue(busy(ask(b, accounts=[accounts[21]])))
+        self.assertEqual(ask(b, command='unsubscribe', books=[dict(book, both=True)])['status'], 'success')
+        self.assertEqual(ask(b, mpt_issuances=['00000001' + 'AB' * 20], accounts=[accounts[21]])['status'], 'success')
+        # A closed session's subscriptions are freed with it.
+        a.sock.close()
+        for _ in range(100):
+            answer = ask(b, accounts=accounts[22:26])
+            if answer['status'] == 'success': break
+            self.assertTrue(busy(answer)); time.sleep(.05)
+        else:
+            self.fail('a closed session kept its subscriptions')
+        # Admin sessions are not counted, and fill none of the room.
+        c = session(admin)
+        self.assertEqual(ask(c, accounts=accounts[:30])['status'], 'success')
+        self.assertTrue(busy(ask(b, accounts=[accounts[30]])))
+        c.sock.close()
+        d = session(port)
+        self.assertTrue(busy(ask(d, accounts=[accounts[31]])))
+        self.assertEqual(ask(b, command='unsubscribe', accounts=accounts[22:26])['status'], 'success')
+        self.assertEqual(ask(d, accounts=accounts[31:35])['status'], 'success')
+
     def test_websocket_requests_are_answered_as_each_is_ready(self):
         # A session's requests run alongside each other and are answered by id as each is ready:
         # a quick one is not held behind a slower one sent before it (here a forwarded fee whose
