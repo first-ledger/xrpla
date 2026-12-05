@@ -149,6 +149,7 @@ Json restore_store(RestoreOptions const& options, fs::path const& root, bool com
         compact_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
     }
     auto result = store.status();
+    result["baseline_exact"] = store.baseline_exact();
     result["ledgers_applied"] = applied; result["bytes_read"] = feed.bytes_read();
     result["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     result["timings"] = {{"read", reading}, {"verify", verifying}, {"store", storing}, {"flush", flushing}, {"compact", compact_seconds}, {"replay", replay.timings()}};
@@ -348,12 +349,15 @@ Json restore(RestoreOptions const& options) {
         // store holds was verified by the restore's replay before it was appended (in this run
         // or the one it resumes), so the plan does not replay them again; a complete plan for
         // the same ledgers is not written again either (import_clio). With a host, the plan is
-        // loaded as it is written (the store is verified already).
+        // loaded as it is written (the store is verified already). That holds for the baseline's
+        // objects only if the store was emptied before they went in (Store::baseline_exact, audit
+        // F4): a staging store initialized by an older version may keep objects of a snapshot
+        // whose root check failed, so its plan replays and checks every ledger again.
         auto staging = options.output / "store-staging";
         Json result{{"store", restore_store(options, staging, false)}};  // read once, in order: not compacted
         ClioOptions clio{ImportOptions{staging, options.output / "plan", ""}, options.clio_host, options.clio_keyspace, options.clio_username, options.clio_port, options.clio_tls,
                          options.jobs, options.load_jobs};
-        result["clio"] = import_clio(clio, false);
+        result["clio"] = import_clio(clio, !result["store"].value("baseline_exact", false));
         return result;
     }
     throw Error("--to must be nudb, rocksdb, store, clio or spool");

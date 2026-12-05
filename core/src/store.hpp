@@ -62,6 +62,9 @@ public:
     std::optional<std::uint32_t> baseline_ledger() const override;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> served_ledgers() const override;
     bool initialized() const;
+    // Initialized by a version that empties the store first (audit F4): its objects are exactly the
+    // baseline the caller verified, plus the ledgers appended since.
+    bool baseline_exact() const;
     Json checkpoint_files() const;
     void finish_admission(Json const& files);
     Json query(std::string const& kind, std::string const& key, std::uint32_t sequence) const;
