@@ -650,6 +650,33 @@ TEST(PeerRelay, DropsForgedAndStaleValidations) {
     EXPECT_EQ(counts.at("relayed"), 0u);
 }
 
+// Old validations, validly signed, are charged as useless data before their signature is
+// checked (audit F2; xrpld's kFeeUselessData): a peer sending them without end is dropped, at
+// 150 a message past 25,000 * 32 about 5,400 of them, and a current one from another peer still
+// goes on.
+TEST(PeerRelay, ChargesStaleValidationsUntilTheSenderIsDropped) {
+    Relaying node(3);
+    auto v = validator(), t = validator();
+    node.trust(t);
+    std::vector<protocol::TMValidation> stale;
+    for (std::uint32_t i = 0; i < 6000; ++i) stale.push_back(validation(v, 1000 + i, 600));
+    for (auto& message : stale) {
+        try { node.clients[0]->send(protocol::mtVALIDATION, message); } catch (std::exception const&) { break; }
+    }
+    for (int i = 0; i < 200 && node.served.server->status().at("peers_dropped").get<std::uint64_t>() < 1; ++i) std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(node.served.server->status().at("peers_dropped"), 1u);
+    auto counts = node.relay->status().at("validations");
+    EXPECT_GE(counts.at("stale").get<std::uint64_t>(), 5000u);
+    EXPECT_EQ(counts.at("invalid"), 0u);
+    EXPECT_EQ(counts.at("relayed"), 0u);
+    auto current = validation(t, 9000);
+    node.clients[1]->send(protocol::mtVALIDATION, current);
+    auto got = await(*node.clients[2], protocol::mtVALIDATION, 5s);
+    ASSERT_TRUE(got);
+    EXPECT_EQ(got->payload, current.SerializeAsString());
+    EXPECT_EQ(node.relay->status().at("validations").at("relayed"), 1u);
+}
+
 TEST(PeerRelay, RelaysTrustedProposalsAsXrpldDoesByDefault) {
     Relaying node(2);
     auto trusted = validator(), unlisted = validator();

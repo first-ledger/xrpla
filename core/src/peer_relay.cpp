@@ -39,6 +39,8 @@ constexpr auto source_idle = std::chrono::minutes(5);
 // What xrpld charges a peer that relays a message whose signature fails or cannot be one
 // (kFeeInvalidSignature), or one too short to be a validation (kFeeMalformedRequest).
 constexpr double invalid_signature_fee = 2000, malformed_fee = 200;
+// What xrpld charges a peer that relays a validation that is not current (kFeeUselessData).
+constexpr double useless_fee = 150;
 // A session with this much waiting to be sent is skipped by relays. xrpld queues relays to any
 // peer and drops one whose queue stays long (PeerImp::onTimer); this node also fails a session
 // at 24 MiB waiting (PeerSession), which relays must not bring about: a peer that far behind
@@ -237,15 +239,23 @@ struct PeerRelay::Impl {
         } catch (std::exception const&) { ++validations.invalid; penalize(from, malformed_fee); return std::nullopt; }
         auto key = raw(r::sha512Half(r::makeSlice(bytes)));
         if (!sighting(from, key, now)) { ++validations.duplicate; return std::nullopt; }
+        // Whether it is current is asked before its signature, and one that is not is charged as
+        // useless data: xrpld 3.5.0 (PeerImp::onMessage(TMValidation)) takes this order, its
+        // suppression, a parse without the signature, isCurrent (charging kFeeUselessData), and
+        // only then the signature (checkValidation). Otherwise old, validly signed validations
+        // would cost a verification each and their sender nothing. After the sighting, as there:
+        // only the first peer to send a copy pays, not each peer relaying it as it goes stale.
+        auto signed_at = static_cast<std::int64_t>(parsed->getSignTime().time_since_epoch().count());
+        auto network_now = static_cast<std::int64_t>(xrpl_seconds_now());
+        if (signed_at <= network_now - signed_before || signed_at >= network_now + signed_after) {
+            ++validations.stale; penalize(from, useless_fee); return std::nullopt;
+        }
         bool valid = false;
         try { valid = parsed->isValid(); } catch (std::exception const&) {}
         if (!valid) { ++validations.invalid; penalize(from, invalid_signature_fee); return std::nullopt; }
         auto const& signer_key = parsed->getSignerPublic();
         Bytes signer(reinterpret_cast<char const*>(signer_key.data()), signer_key.size());
         bool is_trusted = trusted && trusted(signer);
-        auto signed_at = static_cast<std::int64_t>(parsed->getSignTime().time_since_epoch().count());
-        auto network_now = static_cast<std::int64_t>(xrpl_seconds_now());
-        if (signed_at <= network_now - signed_before || signed_at >= network_now + signed_after) { ++validations.stale; return std::nullopt; }
         passed(from, key, signer, is_trusted, now);
         if (!is_trusted && options.validations == Policy::drop_untrusted) { ++validations.untrusted; return std::nullopt; }
         if (options.relay && (is_trusted || options.validations == Policy::all)) relay(protocol::mtVALIDATION, payload, key, signer, is_trusted, validations);
@@ -287,7 +297,12 @@ struct PeerRelay::Impl {
         if (!options.relay || (!is_trusted && options.proposals != Policy::all)) return;
         auto network_now = static_cast<std::int64_t>(xrpl_seconds_now());
         auto close = static_cast<std::int64_t>(set.closetime());
-        if (close < network_now - proposal_window || close > network_now + proposal_window) { ++proposals.stale; return; }
+        // Not charged (audit H-P7, kept at parity): xrpld 3.5.0 asks no proposal's close time in
+        // PeerImp::onMessage(TMProposeSet) or checkPropose, and charges none for it; consensus
+        // only sets stale positions aside (ConsensusProposal::isStale). An honest xrpld peer may
+        // relay one this node finds stale (an untrusted one, under relay_untrusted_proposals, or
+        // one from a validator whose clock is off), and a stale one costs no verification here.
+        if (close <network_now - proposal_window || close > network_now + proposal_window) { ++proposals.stale; return; }
         auto digest = r::sha512Half(r::HashPrefix::Proposal, std::uint32_t(set.proposeseq()), std::uint32_t(set.closetime()), previous, position);
         if (!r::verifyDigest(r::PublicKey(r::makeSlice(node_key)), digest, r::makeSlice(signature), false)) {
             ++proposals.invalid; penalize(from, invalid_signature_fee); return;
