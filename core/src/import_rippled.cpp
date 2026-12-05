@@ -421,6 +421,7 @@ unsigned default_jobs() {
 class RestoreVerifier {
     std::unique_ptr<StateReplay> replay_;
     std::unique_ptr<LedgerVerifier> libxrpl_;
+    std::uint32_t submitted_ = 0;  // the newest ledger handed to the replay
 public:
     static bool libxrpl_selected() {
         auto const* chosen = std::getenv("XRPLA_RESTORE_VERIFIER");
@@ -445,12 +446,22 @@ public:
     void apply(LedgerRecord const& ledger) { if (replay_) replay_->apply(ledger); else libxrpl_->advance(ledger); }
     // The replay verifies in a pipeline (wait for a ledger before relying on it); libxrpl's
     // verifier applies each ledger as it is submitted.
-    void submit(std::shared_ptr<LedgerRecord const> ledger) { if (replay_) replay_->submit(std::move(ledger)); else libxrpl_->advance(*ledger); }
+    void submit(std::shared_ptr<LedgerRecord const> ledger) {
+        if (!replay_) { libxrpl_->advance(*ledger); return; }
+        auto sequence = ledger->sequence;
+        replay_->submit(std::move(ledger));
+        submitted_ = sequence;
+    }
     void wait(std::uint32_t sequence) { if (replay_) replay_->wait(sequence); }
     bool verified(std::uint32_t sequence) const { return !replay_ || replay_->verified(sequence); }
     // A baseline's own ledger: only its transactions are new.
     void apply_transactions(LedgerRecord const& ledger) { if (replay_) replay_->apply_transactions(ledger); else libxrpl_->persist_transactions(ledger); }
-    void persist() { if (libxrpl_) libxrpl_->persist(); }
+    // Before a commit: every ledger submitted is verified (the replay's are checked on other
+    // threads, and a window committed before its root checks would name a ledger that may yet
+    // fail, audit F5), and libxrpl's verifier saves its state. The replay's wait drains its
+    // pipeline: a caller that commits elsewhere once a window is verified (commit_due, the
+    // intervals' committer) waits there instead and does not call this.
+    void persist() { if (replay_) replay_->wait(submitted_); else libxrpl_->persist(); }
     void writing(bool on) { if (replay_) replay_->writing(on); }
     void resume(Bytes const& header) { libxrpl_->resume(header); }  // libxrpl's only
     Header header() const { return replay_ ? replay_->header() : libxrpl_->header(); }
@@ -684,7 +695,10 @@ Json write_rippled(RippledSource& source, fs::path const& output, std::string co
             // no verifier state (no ledger is applied again). The receipt's header must be the
             // ledger it names, and a NuDB build its checkpoint (else the build starts over, as
             // from a receipt of an older release).
-            if (last == source.last && old.contains("last_header") && (!nudb || old.contains("nudb_data_size"))) {
+            // A RocksDB receipt must also say its windows committed verified: 0.5.0's could name
+            // a last ledger whose replay then failed (audit F5), and finishing would keep it. One
+            // without the mark starts over, verifying every ledger again.
+            if (last == source.last && old.contains("last_header") && (nudb ? old.contains("nudb_data_size") : old.value("verified_windows", false))) {
                 auto header = from_hex(old.at("last_header").get<std::string>());
                 if (old.at("last_hash") == decode_header(header).hash) { finish_only = true; finish_header = std::move(header); }
             }
@@ -717,6 +731,9 @@ Json write_rippled(RippledSource& source, fs::path const& output, std::string co
     // names no ledgers. A stop before the first window commits then leaves no receipt naming
     // nodes the files no longer hold, or a finish whose data file has grown since.
     if (nudb) refuse_written_since_finished(output, previous);
+    // Every window this run commits is verified first (verifier.persist, commit_due): the mark
+    // a RocksDB finish_only requires. Set after the identity check, which older receipts lack it for.
+    identity["verified_windows"] = true;
     auto begun = resumed || finish_only ? previous : identity;
     begun.erase("finished"); begun.erase("nudb");
     if (!fs::exists(receipt) || begun != previous) { write_file(receipt.string() + ".part", begun.dump()); durable_rename(receipt.string() + ".part", receipt); }
@@ -839,8 +856,8 @@ Json write_rippled(RippledSource& source, fs::path const& output, std::string co
     // and repeats idempotent writes for an incomplete window. With the replay into NuDB a
     // window commits on the SQL thread once its last ledger is verified, while the next ones
     // are verified meanwhile, NuDB's checkpoint and SQL's commit at once (they sync different
-    // files); otherwise the loop commits it, nodes first (libxrpl's verifier persists its
-    // state then, RocksDB syncs).
+    // files); otherwise the loop commits it once every ledger submitted is verified, nodes
+    // first (libxrpl's verifier persists its state then, RocksDB syncs).
     constexpr std::uint64_t window = 2048;
     bool const background = builder && verifier.replays();
     bool in_window = false;  // on the SQL thread, or here once it is idle
@@ -936,6 +953,10 @@ Json write_rippled(RippledSource& source, fs::path const& output, std::string co
             } else {
                 timed(phases.commit, [&] {
                     sql.wait();
+                    // Every ledger of the window verified before its nodes, rows and receipt are
+                    // made durable, as commit_due waits: the replay's nodes reach RocksDB as it
+                    // verifies, and a receipt naming a ledger whose root check then fails would be
+                    // finished by a rerun (finish_only) without verifying it (audit F5).
                     verifier.persist();
                     durable_nodes();
                     if (in_window) { transactions.exec("COMMIT"); ledgers.exec("COMMIT"); in_window = false; fault_after_rows(); }
@@ -1265,7 +1286,9 @@ Json restore_rippled_intervals(RestoreOptions const& options, std::vector<std::u
             rows.push_back(TaskPool::shared().submit([ledger] { return ledger_rows(*ledger); }).share());
             ++written;
             if (rows.size() >= 2048 || seq == end) {
-                verifier.persist();  // libxrpl's verifier: its state, before the window commits
+                // libxrpl's verifier: its state, before the window commits. The replay is waited
+                // for on the committer (`verified`), so this job goes on submitting meanwhile.
+                if (!verifier.replays()) verifier.persist();
                 committed = commit(start, std::exchange(rows, {}), ledger->header, verified);
                 auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
                 std::cerr << "Interval " << start << ": ledger " << seq << " / " << end << " (" << static_cast<std::uint64_t>(written / std::max(seconds, 1e-3)) << " ledgers/s in all)\n";
