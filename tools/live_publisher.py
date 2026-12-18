@@ -283,6 +283,7 @@ class Runner:
                    '--fragment-ledgers', str(a.fragment_ledgers), '--tip-fragment-ledgers', str(a.tip_fragment_ledgers)]
         if a.encoder: command += ['--encoder', a.encoder]
         if a.index_tool: command += ['--index-tool', a.index_tool]
+        if a.push: self.restore_missing()
         # A publish run writes its catalog generation last, so stopping it midway is safe. It runs
         # in its own process group: its pool workers and tools hold its pipes and bucket lock, so a
         # stop signals all of them, and kills any still running a minute later.
@@ -303,6 +304,28 @@ class Runner:
         self.touch(published={'generation': report.get('generation'), 'tip': (report.get('tip') or {}).get('seq'), 'time': int(time.time())})
         if a.push: self.mirror(report.get('generation'))
         return report
+
+    def restore_missing(self):
+        """Download from the remote the pieces and fragments the catalog names that the bucket
+        lacks: bundling and joining fragments read them from it, and a bucket rebuilt after a
+        reinstall or restore holds only what it published itself. Each is checked against the
+        catalog's SHA-256. Bundles and snapshot parts are not: nothing here reads them again once
+        reclaimed. The publish run (which holds no credentials) fails while any is missing."""
+        a = self.args; bucket = Bucket(a.bucket)
+        try:
+            catalog = load_catalog(bucket, Signer().sign(b'', a.signing_key)[0])
+            if not catalog: return
+            missing = [r for r in catalog['ranges'] + catalog.get('tail', {}).get('ranges', [])
+                       if r['kind'] != 'bundle' and not bucket.exists(r['object'])]
+            if not missing: return
+            with open(Path(a.bucket) / '.publisher.lock', 'w') as lock:
+                try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError: self.log(event='restore_deferred', reason='another process holds the bucket lock'); return
+                s3 = S3.from_environment()
+                for r in missing:
+                    size = s3.download(r['object'], bucket.path(r['object']), r['sha256'], r.get('size'))
+                    self.log(event='restored_local', object=r['object'], bytes=size)
+        except Exception as error: self.log(event='restore_failed', error=str(error)[-2000:])  # tried again before the next publish
 
     def mirror(self, generation):
         """Push `generation` (unless pushed already) and reclaim what the remote then holds, holding
