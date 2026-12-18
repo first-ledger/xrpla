@@ -400,6 +400,11 @@ def build_bundle(bucket, pieces, zstd, scratch, index_tool=None, kind='bundle'):
     for before, after in zip(pieces, pieces[1:]):
         if after['first'] != before['last'] + 1 or after['parent_hash'] != before['last_hash']:
             raise ValueError(f"{kind} parts do not chain: {before['first']}-{before['last']} then {after['first']}-{after['last']}")
+    # A bucket rebuilt from the remote (after a reinstall) holds only what it published itself.
+    missing = [p['object'] for p in pieces if not bucket.exists(p['object'])]
+    if missing:
+        raise FileNotFoundError(f"{kind} {pieces[0]['first']}-{pieces[-1]['last']} needs parts this bucket does not hold: "
+                                + ', '.join(missing) + ' (a pushing live_publisher downloads them from the remote before its next run)')
     rows = []; counts, prefixes = array('I'), array('Q')
     for piece in pieces:
         c = xrpp.Container.open(bucket.path(piece['object']), piece['sha256'], piece['directory_sha256'])

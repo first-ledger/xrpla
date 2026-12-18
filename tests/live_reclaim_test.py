@@ -412,6 +412,34 @@ class Runner(unittest.TestCase):
         self.assertEqual(sorted(names), ['bundles/1001-2000.b.xrpp', 'snapshots/1000.s/part-0', 'snapshots/1000.s/part-1'])
         self.assertEqual(self.events, [{'event': 'reclaimed_local', 'files': 3, 'bytes': 30}])
 
+    def test_pieces_and_fragments_the_bucket_lacks_are_downloaded_before_a_publish(self):
+        # A bucket rebuilt after a reinstall: the piece and a tail fragment the catalog names are
+        # missing, and so is the bundle (reclaimed: nothing reads it here, so it stays remote).
+        fragment = {'kind': 'fragment', 'first': 2501, 'last': 2550, 'object': 'fragments/2501-2550.f.xrpp', 'sha256': sha(b'fragment')}
+        catalog = dict(self.catalog, tail={'ranges': [fragment]})
+        remote = {r['object']: (self.bucket / r['object']).read_bytes() for r in self.catalog['ranges']}
+        remote[fragment['object']] = b'fragment'
+        for r in self.catalog['ranges']: (self.bucket / r['object']).unlink()
+        downloads = []
+        def download(key, target, expected_sha256, expected_size=None):
+            downloads.append(key); assert sha(remote[key]) == expected_sha256
+            Path(target).parent.mkdir(parents=True, exist_ok=True); Path(target).write_bytes(remote[key]); return len(remote[key])
+        with mock.patch.object(live_publisher, 'load_catalog', return_value=catalog), mock.patch.object(live_publisher, 'Signer'), \
+             mock.patch.object(live_publisher, 'S3') as s3:
+            s3.from_environment.return_value.download.side_effect = download
+            self.runner.restore_missing()
+            self.assertEqual(downloads, ['pieces/2001-2500.p.xrpp', 'fragments/2501-2550.f.xrpp'])
+            self.assertEqual((self.bucket / 'pieces/2001-2500.p.xrpp').read_bytes(), b'piece' * 50)
+            self.assertFalse((self.bucket / 'bundles/1001-2000.b.xrpp').exists())
+            self.assertEqual([(e['event'], e['object']) for e in self.events],
+                             [('restored_local', 'pieces/2001-2500.p.xrpp'), ('restored_local', 'fragments/2501-2550.f.xrpp')])
+            # With nothing missing the remote is not asked.
+            s3.reset_mock(); self.runner.restore_missing(); s3.from_environment.assert_not_called()
+            # A failed download is logged; the publish run then names what is missing.
+            (self.bucket / 'pieces/2001-2500.p.xrpp').unlink(); s3.from_environment.return_value.download.side_effect = ValueError('Object differs from catalog')
+            self.runner.restore_missing()
+        self.assertEqual(self.events[-1], {'event': 'restore_failed', 'error': 'Object differs from catalog'})
+
     def test_a_push_waits_while_another_holds_the_bucket_lock(self):
         # A merge (or a publish run) holds the bucket's lock: neither push nor reclaim runs, and
         # both hold it themselves when they do.

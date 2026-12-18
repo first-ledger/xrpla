@@ -65,6 +65,17 @@ class BucketFiles(unittest.TestCase):
             # Only the objects' temporary copies under the bucket's object directories go, before the run.
             self.assertEqual(seen, [sorted(kept + ['.publisher.lock'])])
 
+    def test_a_bundle_whose_pieces_the_bucket_lacks_names_them(self):
+        # A bucket rebuilt after a reinstall lacks the pieces published before it.
+        import piece_publisher as pp
+        with tempfile.TemporaryDirectory() as tmp:
+            bucket = pp.Bucket(Path(tmp) / 'bucket'); (Path(tmp) / 'bucket' / 'pieces').mkdir()
+            (Path(tmp) / 'bucket' / 'pieces' / '3-4.b.xrpp').write_bytes(b'x')
+            pieces = [{'first': 1, 'last': 2, 'parent_hash': '00', 'last_hash': 'aa', 'object': 'pieces/1-2.a.xrpp'},
+                      {'first': 3, 'last': 4, 'parent_hash': 'aa', 'last_hash': 'bb', 'object': 'pieces/3-4.b.xrpp'}]
+            with self.assertRaisesRegex(FileNotFoundError, r'bundle 1-4 needs parts this bucket does not hold: pieces/1-2\.a\.xrpp \('):
+                pp.build_bundle(bucket, pieces, None, tmp)
+
 
 @unittest.skipUnless(DECODER and SNAPSHOT, 'Compiled decoder and snapshot tool supplied by CTest')
 class PiecePublication(unittest.TestCase):
